@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * Layouts of many charts at once, picked from a list as TradingView offers
- * them: two side by side, a big one over three, four by four. A template lays
+ * Layouts of many charts at once, picked from a list: two side by side, a big one over three, four by four. A template lays
  * out the charts; the panels that are not charts keep their groups, in a column
  * at the right.
  *
@@ -105,7 +107,7 @@ export function applyTemplate(doc: WorkspaceDoc, template: Template): number {
   for (const g of all) {
     if (inSide.has(g.id)) continue;
     const panels = g.panels.filter((id) => !isChart(doc.panels[id]));
-    if (panels.length > 0) strays.push({ kind: 'tabs', id: uid('tabs'), panels, active: panels.includes(g.active) ? g.active : panels[0]! });
+    if (panels.length > 0) strays.push({ kind: 'tabs', id: uid('tabs'), panels, active: panels.includes(g.active) ? g.active : panels[0]!, ...(g.dock ? { dock: g.dock } : {}) });
   }
 
   // Charts for every cell: those open, then new ones down the watchlist.

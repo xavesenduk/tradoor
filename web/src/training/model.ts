@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto and contributors, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * Training: paper trading on Binance's BTC, ETH and SOL perpetuals at their
- * live prices, the account kept by the server (bins/server/src/training.rs) —
+ * Training: paper trading on Binance's USDT perpetuals at their live prices, the account kept by the server (bins/server/src/training.rs) —
  * one position a coin, isolated margin, Binance's fees, liquidation and
  * funding. What the page adds: the account's worth at the price it sees, the
  * positions drawn on the chart, and the statistics, read with the journal's.
@@ -10,7 +12,10 @@ import { json } from '../lib/api';
 import type { Style } from '../lib/drawing-style';
 import type { Trade } from '../journal/model';
 
+/** The coins a button away; every other Binance USDT perpetual is a search away. */
 export const TRAINING_MARKETS = ['binance-perp:BTCUSDT', 'binance-perp:ETHUSDT', 'binance-perp:SOLUSDT'] as const;
+/** A market training trades: one of Binance's USDT perpetuals. */
+export const isTrainingMarket = (market: string): boolean => /^binance-perp:[A-Z0-9]{1,20}USDT$/.test(market);
 export const symbolOfMarket = (market: string): string => market.split(':')[1] ?? market;
 export const marketOfSymbol = (symbol: string): string => `binance-perp:${symbol}`;
 /** `BTC` for `BTCUSDT`. */
@@ -145,39 +150,6 @@ export const unrealized = (p: Position, price: number): number => (price - p.ent
 /** That over its margin: Binance's return on equity. */
 export const roe = (p: Position, price: number): number => (p.margin > 0 ? unrealized(p, price) / p.margin : 0);
 
-/** Where a position of `qty` at `entry` would be liquidated, at `leverage` and the coin's maintenance rate. */
-export function liquidationAt(side: Side, entry: number, leverage: number, mmr: number): number {
-  const at = side === 'long' ? (entry * (1 - 1 / leverage)) / (1 - mmr) : (entry * (1 + 1 / leverage)) / (1 + mmr);
-  return Math.max(0, at);
-}
-
-export interface Worth {
-  /** Cash, with what the open positions make now. */
-  equity: number;
-  unrealized: number;
-  /** The margin the positions hold and the orders would take. */
-  used: number;
-  /** What is free to put up. */
-  available: number;
-}
-
-/** An account's worth at the prices given — as the server reckons what is free to put up. */
-export function worth(s: State, priceOf: (symbol: string) => number | undefined): Worth {
-  let open = 0;
-  let used = 0;
-  for (const p of s.positions) {
-    const price = priceOf(p.symbol);
-    if (price !== undefined) open += unrealized(p, price);
-    used += p.margin;
-  }
-  for (const o of s.orders) {
-    const held = s.positions.find((p) => p.symbol === o.symbol);
-    const against = held && (held.side === 'long') !== (o.side === 'buy') ? held.qty : 0;
-    used += (Math.max(0, o.qty - against) * o.price) / (s.leverage[o.symbol] ?? 20);
-  }
-  return { equity: s.wallet + open, unrealized: open, used, available: s.wallet - used };
-}
-
 /**
  * A closed training trade as the journal's statistics read one: its fees set
  * so the journal's own reckoning — exit less entry, less fees — comes to what
@@ -209,6 +181,7 @@ export function asJournal(t: ClosedTrade): Trade {
     auto: false,
     strategy: REASON_LABEL[t.reason],
     notes: '',
+    tags: [],
     createdAt: t.closedAt,
     updatedAt: t.closedAt,
     legs: [],
@@ -225,37 +198,9 @@ export interface Shape {
   style: Style;
 }
 
-const BOX: Style = { profitLine: '#d1d4dc', stopLine: '#f2364566', profitFill: '#d1d4dc1a', stopFill: '#f236451a', riskUnit: 'cash', lot: 1, compact: true };
-/** How far an open position's box runs past now. */
-const AHEAD = 20 * 60_000;
-
-/** A position box needs a stop on one side of the entry and a target on the other: what it has, or, missing one, the other mirrored. */
-function levels(side: Side, entry: number, stop: number | null, target: number | null): { stop: number; target: number } | null {
-  const dir = way(side);
-  const s = stop !== null && (entry - stop) * dir > 0 ? stop : null;
-  const t = target !== null && (target - entry) * dir > 0 ? target : null;
-  if (s !== null && t !== null) return { stop: s, target: t };
-  if (s !== null) return { stop: s, target: entry + (entry - s) };
-  if (t !== null) return { stop: entry - (t - entry), target: t };
-  return null;
-}
-
-function box(side: Side, from: number, to: number, entry: number, stop: number, target: number, qty: number): Shape {
-  return {
-    kind: side,
-    points: [
-      { time: from, price: entry },
-      { time: from, price: stop },
-      { time: to, price: target },
-    ],
-    label: null,
-    style: { ...BOX, risk: Math.abs(entry - stop) * qty },
-  };
-}
-
 const MINUTE = 60_000;
-/** The one-minute candle a moment falls in. */
-export const candleOf = (ms: number): number => Math.floor(ms / MINUTE) * MINUTE;
+/** The candle, one minute long unless `step` says otherwise, a moment falls in. */
+export const candleOf = (ms: number, step = MINUTE): number => Math.floor(ms / step) * step;
 const BULL = '#089981';
 const BEAR = '#f23645';
 
@@ -268,39 +213,29 @@ const glyph = (time: number, price: number, text: string, color: string, size: n
 });
 
 /**
- * What the chart shows of a coin's trading, clear and out of the candles' way,
- * as a strategy tester marks its trades: each trade of the run an arrow at its
- * entry — up for a long, down for a short — a thin dashed line to where it got
- * out, and a dot there, the line and dot green for a gain and red for a loss;
- * what it made, and the rest, come up over either candle (see `marked`);
- * the open position as a box running on, its stop the stop loss or else the
- * liquidation price; and each resting order as a line.
+ * The run's closed trades on the chart, clear and out of the candles' way, as
+ * a strategy tester marks its trades: each an arrow at its entry — up for a
+ * long, down for a short — a thin dashed line to where it got out, and a dot
+ * there, the line and dot green for a gain and red for a loss; what it made,
+ * and the rest, come up over either candle (see `marked`). The open position,
+ * its exits and the resting orders are the order system's lines.
  */
-export function shapes(s: State | null, trades: readonly ClosedTrade[], symbol: string, now: number): Shape[] {
+export function shapes(trades: readonly ClosedTrade[], symbol: string, step = MINUTE): Shape[] {
   const out: Shape[] = [];
   for (const t of trades.filter((x) => x.symbol === symbol).slice(0, 60)) {
     const tone = t.net >= 0 ? BULL : BEAR;
-    const entered = candleOf(t.openedAt);
-    const closed = candleOf(t.closedAt);
+    const entered = candleOf(t.openedAt, step);
+    const closed = candleOf(t.closedAt, step);
     out.push({ kind: 'trendline', points: [{ time: entered, price: t.entry }, { time: closed, price: t.exit }], label: null, style: { color: `${tone}cc`, width: 1, dash: 'dashed' } });
     out.push(glyph(entered, t.entry, t.side === 'long' ? '▲' : '▼', t.side === 'long' ? BULL : BEAR, 14));
     out.push(glyph(closed, t.exit, '●', tone, 10));
-  }
-  const p = s?.positions.find((x) => x.symbol === symbol);
-  if (p) {
-    const at = levels(p.side, p.entry, p.sl ?? p.liquidation, p.tp);
-    if (at) out.push(box(p.side, p.openedAt, now + AHEAD, p.entry, at.stop, at.target, p.qty));
-  }
-  for (const o of s?.orders.filter((x) => x.symbol === symbol) ?? []) {
-    const label = `${o.side === 'buy' ? 'Buy' : 'Sell'} limit ${Number(o.qty.toPrecision(4))}`;
-    out.push({ kind: 'trendline', points: [{ time: o.createdAt, price: o.price }, { time: now + AHEAD, price: o.price }], label, style: { color: '#ffc247', width: 1, dash: 'dashed', textColor: '#ffc247', priceLabels: true } });
   }
   return out;
 }
 
 /** The trades marked on or beside `candle` — entered or closed there — for the details over it. */
-export function marked(trades: readonly ClosedTrade[], symbol: string, candle: number): ClosedTrade[] {
-  const near = (ms: number) => Math.abs(candleOf(ms) - candle) <= MINUTE;
+export function marked(trades: readonly ClosedTrade[], symbol: string, candle: number, step = MINUTE): ClosedTrade[] {
+  const near = (ms: number) => Math.abs(candleOf(ms, step) - candle) <= step;
   return trades.filter((t) => t.symbol === symbol && (near(t.openedAt) || near(t.closedAt))).slice(0, 3);
 }
 

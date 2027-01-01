@@ -1,17 +1,19 @@
 <!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only
+     Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) -->
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
-    <title>Community Frost Scripts · tradoor terminal</title>
-    <meta name="description" content="Indicators written in Frost Script and shared by tradoor's traders, each drawn live on the chart it was shared from. Add one to a chart in a click." />
-    <meta property="og:title" content="Community Frost Scripts · tradoor terminal" />
-    <meta property="og:description" content="Indicators written in Frost Script and shared by tradoor's traders, drawn live by tradoor's own engine." />
+    <title>Community Frost Scripts · Tradoor Terminal</title>
+    <meta name="description" content="Indicators written in Frost Script and shared by tradoor's traders, each drawn on the chart it was shared from. Add one to a chart in a click." />
+    <meta property="og:title" content="Community Frost Scripts · Tradoor Terminal" />
+    <meta property="og:description" content="Indicators written in Frost Script and shared by tradoor's traders, drawn by tradoor's own engine." />
     <meta property="og:image" content="/og.png" />
     <meta property="og:type" content="website" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <script src="/moved.js"></script>
+    <script src="/moved.js" async></script>
   </head>
   <body>
     <header class="top">
@@ -26,7 +28,7 @@
         <h1>
           <svg class="ice" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L12 22M3.3 7L20.7 17M3.3 17L20.7 7M12 6.4L10 4.2M12 6.4L14 4.2M7.2 9.2L4.2 9.8M7.2 9.2L6.2 6.3M7.2 14.8L6.2 17.7M7.2 14.8L4.2 14.2M12 17.6L14 19.8M12 17.6L10 19.8M16.8 14.8L19.8 14.2M16.8 14.8L17.8 17.7M16.8 9.2L17.8 6.3M16.8 9.2L19.8 9.8" /></svg>Community scripts
         </h1>
-        <p class="lede">Indicators written in Frost Script, shared by tradoor's traders, and tradoor's own, by @tradoor. Each is drawn live, by tradoor's own engine, on the chart its author shared it from.</p>
+        <p class="lede">Indicators written in Frost Script, shared by tradoor's traders, and tradoor's own, by @tradoor. Each is drawn on the chart its author shared it from; open one to run it live.</p>
       </section>
       <div class="bar">
         <input id="find" type="search" placeholder="Find by name, description or @username" spellcheck="false" autocomplete="off" aria-label="Find a script" />
@@ -46,8 +48,8 @@
           <div class="by"><a id="o-by" href="#"></a> · <span id="o-when"></span></div>
         </div>
         <div class="tabs" role="tablist">
-          <button type="button" role="tab" data-tab="chart" class="on">Chart</button>
-          <button type="button" role="tab" data-tab="source">Source code</button>
+          <button type="button" role="tab" data-tab="chart" class="on"><span>Chart</span></button>
+          <button type="button" role="tab" data-tab="source"><span>Source code</span></button>
         </div>
         <button type="button" class="x" id="o-close" aria-label="Close">esc ✕</button>
       </div>

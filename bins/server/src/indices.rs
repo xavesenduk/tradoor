@@ -1,19 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Series this server works out itself, under the `index` venue: the crypto
-//! market's capitalisation and its parts, as TradingView's CRYPTOCAP names
-//! them, and the VIX.
+//! market's capitalisation and its parts, under the names traders know them
+//! by (TOTAL, TOTAL2, BTC.D…), and the VIX.
 //!
 //! CoinGecko's free `/global` gives what every coin it follows is worth
 //! together and the share each of the ten largest holds, but moves only about
-//! every ten minutes. Its `/coins/markets` moves every minute: the 250 largest
-//! coins' worth, read beside it, carries CoinGecko's figures from one update to
-//! the next — each part moved as its own coins have since. Kept a row a minute
+//! every ten minutes, and in steps of a percent or two as it recounts the
+//! coins it follows. Its `/coins/markets` moves every minute: the 250 largest
+//! coins' worth, each part scaled by the median of what CoinGecko's figures
+//! were to it over the last day (`Scale`), so a recount moves no bar. Kept a row a minute
 //! (`market_cap`), it is drawn as candles of any length, from when the
-//! recording began, CoinGecko keeping its own history for paying subscribers.
+//! recording began, CoinGecko keeping its own history for paying subscribers;
+//! the year before it is read once from CoinMarketCap's and DefiLlama's free
+//! daily figures (`read_cap_history`).
 //! The stablecoins' worth, for TOTALES, is read every ten minutes. The VIX is
 //! Cboe's: its daily bars since 1990 from the CSV it publishes, read every
 //! hour, and its delayed quote every minute — the day's own bar until the
 //! history carries it (`index_bar`), and each new value as a point
-//! (`index_tick`), from which its bars shorter than a day are drawn.
+//! (`index_tick`), from which its bars shorter than a day are drawn. IHSG is
+//! kept apart, in files (`ihsg`).
 //!
 //! Made to answer fast however long the recording grows: the caps are rolled
 //! up by the hour each minute (`index_hour`), so an hour's bars and longer
@@ -22,7 +29,9 @@
 //! polling the same latest bars cost the database one query a minute, not one
 //! each — and `latest` answers a whole watchlist's indices in one request.
 
+use tradoor_limits::Limited;
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,11 +44,14 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
+use tradoor_core::time::{iso_date, parse_iso};
+use tradoor_core::Interval;
 use tradoor_store::now_ms;
 use tradoor_venues::{Product, Venue};
 
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::dns::Doh;
+use crate::ihsg::{self, Ihsg};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -52,6 +64,13 @@ const COINS: &str = "https://api.coingecko.com/api/v3/coins/markets?vs_currency=
 const STABLECOINS: &str = "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category=stablecoins&per_page=250&page=1";
 const VIX_HISTORY: &str = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv";
 const VIX_QUOTE: &str = "https://cdn.cboe.com/api/global/delayed_quotes/quotes/_VIX.json";
+/// The year before the recording, read once: CoinMarketCap's keyless daily
+/// figures (twelve months back at most) and DefiLlama's stablecoins.
+const CAP_HISTORY: &str = "https://pro-api.coinmarketcap.com/public-api/v1/global-metrics/quotes/historical?interval=daily&count=400&time_start=";
+const STABLE_HISTORY: &str = "https://stablecoins.llama.fi/stablecoincharts/all";
+const USDT_HISTORY: &str = "https://stablecoins.llama.fi/stablecoincharts/all?stablecoin=1";
+/// Days back CoinMarketCap's keyless history is asked from, inside its year.
+const HISTORY_DAYS: i64 = 362;
 
 const READ_EVERY: Duration = Duration::from_secs(60);
 /// Reads between two of the stablecoins' worth, and of the VIX's history.
@@ -61,6 +80,12 @@ const HISTORY_EVERY: u32 = 60;
 const MAX_BARS: i64 = 2000;
 /// Minutes of the coins' worth kept, to pair CoinGecko's next figures with the minute they are of.
 const RECENT: usize = 30;
+/// A pairing further from CoinGecko's time than this is no pairing.
+const PAIRED_WITHIN: i64 = 5 * MINUTE;
+/// A part moved more than this in a minute is a bad read, not the market.
+const STEP_AT_MOST: f64 = 0.05;
+/// Minutes in a row held back before a move that large is taken as real.
+const HELD_AT_MOST: u32 = 5;
 /// Answers kept in memory at most; past it they all go, to be asked again.
 const CACHED: usize = 512;
 /// Indices one `latest` request may name.
@@ -81,11 +106,13 @@ enum Source {
     Cap(&'static str),
     /// Daily bars kept in `index_bar`, and the value through the day in `index_tick`.
     Quoted,
+    /// Daily bars kept in files (`ihsg`).
+    Filed,
 }
 
 /// Capitalisations in billions of dollars, so a chart's scale reads `2,756.79`
 /// rather than thirteen digits; shares in percent.
-const SERIES: [Series; 10] = [
+const SERIES: [Series; 11] = [
     Series { symbol: "TOTAL", name: "Crypto total market cap, $B", quote: "USD", decimals: 2, source: Source::Cap("total / 1e9") },
     Series { symbol: "TOTAL2", name: "Crypto market cap less Bitcoin, $B", quote: "USD", decimals: 2, source: Source::Cap("(total - btc) / 1e9") },
     Series { symbol: "TOTAL3", name: "Crypto market cap less Bitcoin and Ether, $B", quote: "USD", decimals: 2, source: Source::Cap("(total - btc - eth) / 1e9") },
@@ -96,6 +123,7 @@ const SERIES: [Series; 10] = [
     Series { symbol: "ETH_D", name: "Ether dominance, %", quote: "%", decimals: 2, source: Source::Cap("eth / total * 100") },
     Series { symbol: "USDT_D", name: "Tether dominance, %", quote: "%", decimals: 2, source: Source::Cap("usdt / total * 100") },
     Series { symbol: "VIX", name: "Cboe Volatility Index, delayed", quote: "", decimals: 2, source: Source::Quoted },
+    Series { symbol: ihsg::SYMBOL, name: "IDX Composite, Indonesia, daily", quote: "IDR", decimals: 2, source: Source::Filed },
 ];
 
 fn series(symbol: &str) -> Option<&'static Series> {
@@ -116,32 +144,38 @@ pub struct Indices {
     /// The stablecoins' worth as last read, carried into each row until the next.
     stable: Mutex<Option<f64>>,
     caps: Mutex<Caps>,
+    ihsg: Ihsg,
     /// Moves with every write: an answer worked out before it is stale.
     generation: AtomicU64,
     /// Answers by request, each with the generation it was worked out in.
     answers: std::sync::Mutex<HashMap<String, (u64, Bytes)>>,
 }
 
-/// CoinGecko's latest figures with the coins' worth then, and the last
-/// minutes' worth to pair its next ones with.
+/// The last minutes' worth to pair CoinGecko's next figures with, what its
+/// figures were to the coins' worth over the last day, and the last minute
+/// written, to hold back one out of line with it.
 #[derive(Default)]
 struct Caps {
-    anchor: Option<Anchor>,
     recent: VecDeque<(i64, Coins)>,
+    scale: Scale,
+    last: Option<(i64, Cap)>,
+    held: u32,
 }
 
 impl Indices {
-    pub fn start(pool: deadpool_postgres::Pool, doh: &Arc<Doh>) -> anyhow::Result<Arc<Self>> {
+    pub fn start(pool: deadpool_postgres::Pool, doh: &Arc<Doh>, data_dir: &Path) -> anyhow::Result<Arc<Self>> {
         let http = reqwest::Client::builder().dns_resolver(doh.resolver()).user_agent(concat!("tradoor/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(30)).build()?;
         let indices = Arc::new(Self {
             pool,
             http,
             stable: Mutex::new(None),
             caps: Mutex::new(Caps::default()),
+            ihsg: Ihsg::open(data_dir)?,
             generation: AtomicU64::new(0),
             answers: std::sync::Mutex::new(HashMap::new()),
         });
         tokio::spawn(indices.clone().run());
+        tokio::spawn(indices.clone().run_ihsg());
         Ok(indices)
     }
 
@@ -163,6 +197,9 @@ impl Indices {
                 if let Err(e) = self.read_vix_history().await {
                     tracing::warn!(error = %e, "reading the VIX's history");
                 }
+                if let Err(e) = self.read_cap_history().await {
+                    tracing::warn!(error = %e, "reading the market cap's year before the recording");
+                }
             }
             if let Err(e) = self.read_vix_quote().await {
                 tracing::warn!(error = %e, "reading the VIX");
@@ -172,8 +209,29 @@ impl Indices {
         }
     }
 
+    /// Apart from the rest, so a slow answer of Yahoo's holds up no other
+    /// series: after Jakarta's close, and again a quarter hour after a read
+    /// that failed.
+    async fn run_ihsg(self: Arc<Self>) {
+        loop {
+            let mut wait = READ_EVERY;
+            if self.ihsg.due(now_ms()) {
+                match self.ihsg.refresh(&self.http).await {
+                    Ok(()) => {
+                        self.generation.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = format!("{e:#}"), "reading IHSG");
+                        wait = 15 * READ_EVERY;
+                    }
+                }
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     async fn text(&self, url: &str) -> anyhow::Result<String> {
-        let resp = self.http.get(url).send().await?;
+        let resp = self.http.get(url).send_limited().await?;
         let status = resp.status();
         let body = resp.text().await?;
         if !status.is_success() {
@@ -191,8 +249,8 @@ impl Indices {
         Ok(())
     }
 
-    /// This minute's market cap: CoinGecko's figures, moved since they were
-    /// made as the coins have — or as they are, while the coins do not answer.
+    /// This minute's market cap: the coins' worth at the scale of CoinGecko's
+    /// figures — or its figures as they are, until they have been paired with the coins.
     async fn read_market_cap(&self) -> anyhow::Result<()> {
         let (global, list) = tokio::join!(self.text(GLOBAL), self.text(COINS));
         let global = global.ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| market_cap(&v["data"]));
@@ -207,17 +265,31 @@ impl Indices {
                 }
             }
             if let Some((at, cap)) = global {
-                if caps.anchor.is_none_or(|a| a.at != at) {
-                    // New figures, paired with the coins' worth nearest their time.
-                    if let Some(&(_, then)) = caps.recent.iter().min_by_key(|(m, _)| (m - at).abs()) {
-                        caps.anchor = Some(Anchor { at, cap, coins: then });
+                // New figures, paired with the coins' worth nearest their time.
+                if let Some(&(m, then)) = caps.recent.iter().min_by_key(|(m, _)| (m - at).abs()) {
+                    if (m - at).abs() <= PAIRED_WITHIN {
+                        caps.scale.add(at, &cap, &then);
                     }
                 }
             }
-            match (caps.anchor, coins) {
-                (Some(anchor), Some(c)) => (minute, anchor.now(&c)),
-                _ => global.ok_or_else(|| anyhow!("neither of CoinGecko's answers came"))?,
+            let (at, cap) = match (caps.scale.median(), coins) {
+                (Some(scale), Some(c)) => (minute, scale.of(&c)),
+                // Its figures as they are would step from the scaled ones: no minute rather than a step.
+                (Some(_), None) => bail!("CoinGecko's coins did not answer"),
+                (None, _) => global.ok_or_else(|| anyhow!("neither of CoinGecko's answers came"))?,
+            };
+            match caps.last {
+                Some((t, last)) if at - t <= 10 * MINUTE && caps.held < HELD_AT_MOST && out_of_line(&last, &cap) => {
+                    caps.held += 1;
+                    tracing::warn!(?last, ?cap, "a market cap minute out of line with the last: held back");
+                    return Ok(());
+                }
+                _ => {
+                    caps.held = 0;
+                    caps.last = Some((at, cap));
+                }
             }
+            (at, cap)
         };
         let stable = *self.stable.lock().await;
         let client = self.pool.get().await?;
@@ -232,20 +304,69 @@ impl Indices {
         self.roll_up(Some(at.div_euclid(HOUR) * HOUR)).await
     }
 
+    /// The days before the recording began, once: while the oldest row is
+    /// younger than the year CoinMarketCap gives, each of its days before the
+    /// first recorded minute, Bitcoin's and Ether's worth from their shares,
+    /// Tether's and the stablecoins' from DefiLlama — each scaled to meet the
+    /// recording where it begins, as these count a few coins otherwise than
+    /// CoinGecko does.
+    async fn read_cap_history(&self) -> anyhow::Result<()> {
+        let client = self.pool.get().await?;
+        let oldest: Option<i64> = client.query_one("SELECT min(at) FROM market_cap", &[]).await?.get(0);
+        if oldest.is_none_or(|at| at < now_ms() - HISTORY_DAYS / 2 * DAY) {
+            return Ok(());
+        }
+        let Some(first) = client.query_opt("SELECT at, total, btc, eth, usdt, stable FROM market_cap WHERE top10 IS NOT NULL ORDER BY at LIMIT 1", &[]).await? else { return Ok(()) };
+        let recorded: i64 = first.get(0);
+        let joint = (Cap { total: first.get(1), btc: first.get(2), eth: first.get(3), usdt: first.get(4), top10: 0.0 }, first.get::<_, Option<f64>>(5));
+        drop(client);
+        let from = (now_ms().div_euclid(DAY) - HISTORY_DAYS) * DAY;
+        let url = format!("{CAP_HISTORY}{}T00:00:00Z", iso_date(from));
+        let (caps, stable, usdt) = tokio::join!(
+            self.text(&url),
+            self.text(STABLE_HISTORY),
+            self.text(USDT_HISTORY)
+        );
+        let days = cap_days(&serde_json::from_str(&caps?)?);
+        let stable = pegged_days(&serde_json::from_str(&stable?)?);
+        let usdt = pegged_days(&serde_json::from_str(&usdt?)?);
+        let days: Vec<(i64, Cap, f64)> =
+            days.into_iter().filter_map(|(at, cap)| Some((at, Cap { usdt: *usdt.get(&at.div_euclid(DAY))?, ..cap }, *stable.get(&at.div_euclid(DAY))?))).collect();
+        let rows = met(days, recorded, joint);
+        let Some(first) = rows.first().map(|r| r.0) else { bail!("no days before the recording in CoinMarketCap's answer") };
+        let col = |f: fn(&(i64, Cap, f64)) -> f64| rows.iter().map(f).collect::<Vec<f64>>();
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO market_cap (at, total, btc, eth, usdt, stable)
+                 SELECT * FROM UNNEST($1::bigint[], $2::float8[], $3::float8[], $4::float8[], $5::float8[], $6::float8[]) ON CONFLICT (at) DO NOTHING",
+                &[&rows.iter().map(|r| r.0).collect::<Vec<i64>>(), &col(|r| r.1.total), &col(|r| r.1.btc), &col(|r| r.1.eth), &col(|r| r.1.usdt), &col(|r| r.2)],
+            )
+            .await?;
+        drop(client);
+        self.roll_up_between(first, recorded.div_euclid(HOUR) * HOUR).await?;
+        tracing::info!(days = rows.len(), from = iso_date(first), "read the market cap's year before the recording");
+        Ok(())
+    }
+
     /// Each cap series' hourly bar from the minutes: the hour opening at
     /// `hour`, or every hour since the last rolled up.
     async fn roll_up(&self, hour: Option<i64>) -> anyhow::Result<()> {
-        let client = self.pool.get().await?;
         let from = match hour {
             Some(h) => h,
-            None => client.query_one("SELECT coalesce(max(open_time), 0) FROM index_hour", &[]).await?.get(0),
+            None => self.pool.get().await?.query_one("SELECT coalesce(max(open_time), 0) FROM index_hour", &[]).await?.get(0),
         };
-        let to = hour.map_or(i64::MAX, |h| h + HOUR);
+        self.roll_up_between(from, hour.map_or(i64::MAX, |h| h + HOUR)).await
+    }
+
+    /// Each cap series' hourly bars from the moments from `from` to before `to`.
+    async fn roll_up_between(&self, from: i64, to: i64) -> anyhow::Result<()> {
+        let client = self.pool.get().await?;
         let values = SERIES
             .iter()
             .filter_map(|s| match s.source {
                 Source::Cap(expr) => Some(format!("SELECT '{}' AS symbol, at, {expr} AS v FROM market_cap WHERE at >= $1 AND at < $2", s.symbol)),
-                Source::Quoted => None,
+                Source::Quoted | Source::Filed => None,
             })
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
@@ -323,6 +444,10 @@ impl Indices {
                     .await
                     .ok()
                     .map(|r| (r.get::<_, Option<f64>>(0), r.get::<_, Option<f64>>(1))),
+                Source::Filed => {
+                    let mut days = self.ihsg.bars(Interval::D1, None, None, 2).into_iter().rev().map(|c| c.close);
+                    Some((days.next(), days.next()))
+                }
             };
             let (last, before) = quote.unwrap_or((None, None));
             let last = last.map(|v| s.round(v));
@@ -339,6 +464,7 @@ impl Indices {
                 quote_volume_24h: None,
                 last_price: last,
                 change_pct: last.zip(before).filter(|(_, b)| *b != 0.0).map(|(l, b)| (l / b - 1.0) * 100.0),
+                class: Some("index"),
             });
         }
         out
@@ -356,15 +482,24 @@ struct Cap {
 }
 
 fn market_cap(data: &Value) -> Option<(i64, Cap)> {
-    let total = data["total_market_cap"]["usd"].as_f64().filter(|t| *t > 0.0)?;
+    let counted = data["total_market_cap"]["usd"].as_f64().filter(|t| *t > 0.0)?;
     let shares = data["market_cap_percentage"].as_object()?;
-    let part = |coin: &str| shares.get(coin).and_then(Value::as_f64).unwrap_or(0.0) * total / 100.0;
-    let mut largest: Vec<f64> = shares.values().filter_map(Value::as_f64).collect();
+    // What CoinGecko counts some hours of the day and not others, taken out whenever it is in.
+    let left_out: f64 = NO_COINS.iter().filter_map(|(_, key)| shares.get(*key).and_then(Value::as_f64)).sum::<f64>() * counted / 100.0;
+    let total = counted - left_out;
+    let part = |coin: &str| shares.get(coin).and_then(Value::as_f64).unwrap_or(0.0) * counted / 100.0;
+    let mut largest: Vec<f64> = shares.iter().filter(|(k, _)| NO_COINS.iter().all(|(_, key)| key != k)).filter_map(|(_, v)| v.as_f64()).collect();
     largest.sort_by(|a, b| b.total_cmp(a));
-    let top10 = largest.iter().take(10).sum::<f64>() * total / 100.0;
+    let top10 = largest.iter().take(10).sum::<f64>() * counted / 100.0;
     let at = data["updated_at"].as_i64().map_or_else(now_ms, |s| s * 1000);
     Some((at, Cap { total, btc: part("btc"), eth: part("eth"), usdt: part("usdt"), top10 }))
 }
+
+/// Listed by CoinGecko but no crypto market's: tokenised loans and the like,
+/// by their id in `/coins/markets` and their key in `/global`'s shares.
+/// Figure's HELOC pool (29 billion) comes and goes from CoinGecko's total
+/// through the day: counted, it stepped TOTAL 2% and BTC.D a point.
+const NO_COINS: [(&str, &str); 1] = [("figure-heloc", "figr_heloc")];
 
 /// What `/coins/markets` says the 250 largest coins are worth, by the parts
 /// CoinGecko's figures are made of.
@@ -377,37 +512,139 @@ struct Coins {
     top10: f64,
 }
 
+/// The list without Bitcoin, Ether or Tether is no list; a coin listed above
+/// Bitcoin's worth is a bad figure of CoinGecko's (one was, at hundreds of
+/// trillions, for four minutes) and is left out.
 fn coins_of(list: &Value) -> Option<Coins> {
     let list = list.as_array()?;
     let cap = |c: &Value| c["market_cap"].as_f64().filter(|v| *v > 0.0);
-    let of = |id: &str| list.iter().find(|c| c["id"] == id).and_then(cap).unwrap_or(0.0);
-    let mut caps: Vec<f64> = list.iter().filter_map(cap).collect();
+    let of = |id: &str| list.iter().find(|c| c["id"] == id).and_then(cap);
+    let (btc, eth, usdt) = (of("bitcoin")?, of("ethereum")?, of("tether")?);
+    let mut caps: Vec<f64> = list
+        .iter()
+        .filter(|c| NO_COINS.iter().all(|(id, _)| c["id"] != *id))
+        .filter(|c| c["id"] == "bitcoin" || cap(c).is_some_and(|v| v < btc))
+        .filter_map(cap)
+        .collect();
     caps.sort_by(|a, b| b.total_cmp(a));
-    let all: f64 = caps.iter().sum();
-    (all > 0.0).then(|| Coins { all, btc: of("bitcoin"), eth: of("ethereum"), usdt: of("tether"), top10: caps.iter().take(10).sum() })
+    Some(Coins { all: caps.iter().sum(), btc, eth, usdt, top10: caps.iter().take(10).sum() })
 }
 
-/// CoinGecko's figures as of `at`, and the coins' worth then.
-#[derive(Clone, Copy, Debug)]
-struct Anchor {
-    at: i64,
-    cap: Cap,
-    coins: Coins,
+/// What CoinGecko's figures were to the coins' worth at each of its updates
+/// of the last day. Each part of a minute is its coins' worth times the
+/// median of these: CoinGecko's level, without its steps — a recount it
+/// keeps for a few hours of the day moves no bar.
+#[derive(Default)]
+struct Scale {
+    ratios: VecDeque<(i64, Cap)>,
 }
 
-impl Anchor {
-    /// The figures now: each part moved as its coins have since — the whole
-    /// as the 250 have, Bitcoin as Bitcoin has.
-    fn now(&self, c: &Coins) -> Cap {
-        let moved = |figure: f64, then: f64, now: f64| if then > 0.0 && now > 0.0 { figure * now / then } else { figure };
-        Cap {
-            total: moved(self.cap.total, self.coins.all, c.all),
-            btc: moved(self.cap.btc, self.coins.btc, c.btc),
-            eth: moved(self.cap.eth, self.coins.eth, c.eth),
-            usdt: moved(self.cap.usdt, self.coins.usdt, c.usdt),
-            top10: moved(self.cap.top10, self.coins.top10, c.top10),
+impl Scale {
+    fn add(&mut self, at: i64, cap: &Cap, coins: &Coins) {
+        if self.ratios.back().is_some_and(|(t, _)| *t >= at) {
+            return;
+        }
+        let r = |figure: f64, worth: f64| if figure > 0.0 && worth > 0.0 { Some(figure / worth) } else { None };
+        let (Some(total), Some(btc), Some(eth), Some(usdt), Some(top10)) =
+            (r(cap.total, coins.all), r(cap.btc, coins.btc), r(cap.eth, coins.eth), r(cap.usdt, coins.usdt), r(cap.top10, coins.top10))
+        else {
+            return;
+        };
+        self.ratios.push_back((at, Cap { total, btc, eth, usdt, top10 }));
+        while self.ratios.front().is_some_and(|(t, _)| *t < at - DAY) {
+            self.ratios.pop_front();
         }
     }
+
+    fn median(&self) -> Option<Ratios> {
+        if self.ratios.is_empty() {
+            return None;
+        }
+        let of = |f: fn(&Cap) -> f64| {
+            let mut v: Vec<f64> = self.ratios.iter().map(|(_, c)| f(c)).collect();
+            v.sort_by(f64::total_cmp);
+            let n = v.len();
+            if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+        };
+        Some(Ratios(Cap { total: of(|c| c.total), btc: of(|c| c.btc), eth: of(|c| c.eth), usdt: of(|c| c.usdt), top10: of(|c| c.top10) }))
+    }
+}
+
+/// The median ratios: CoinGecko's figure for each part over its coins' worth.
+#[derive(Clone, Copy, Debug)]
+struct Ratios(Cap);
+
+impl Ratios {
+    fn of(&self, c: &Coins) -> Cap {
+        let r = self.0;
+        Cap { total: c.all * r.total, btc: c.btc * r.btc, eth: c.eth * r.eth, usdt: c.usdt * r.usdt, top10: c.top10 * r.top10 }
+    }
+}
+
+/// Whether a part moved further than a minute moves it.
+fn out_of_line(last: &Cap, now: &Cap) -> bool {
+    let far = |a: f64, b: f64| a > 0.0 && (b / a - 1.0).abs() > STEP_AT_MOST;
+    far(last.total, now.total) || far(last.btc, now.btc) || far(last.eth, now.eth) || far(last.usdt, now.usdt) || far(last.top10, now.top10)
+}
+
+/// A worth has no session to open: each bar opens where the one before
+/// closed, so the days before the recording, one figure each, are bars that
+/// move rather than dashes.
+fn from_last_close(bars: &mut [(i64, f64, f64, f64, f64)]) {
+    for i in 1..bars.len() {
+        let close = bars[i - 1].4;
+        let b = &mut bars[i];
+        b.1 = close;
+        b.2 = b.2.max(close);
+        b.3 = b.3.min(close);
+    }
+}
+
+/// The days before `recorded`, each part scaled by what the recording's first
+/// figures are to the day they fall in (the last before them, if it is not
+/// there): the history meets the recording rather than stepping to it.
+fn met(days: Vec<(i64, Cap, f64)>, recorded: i64, (cap, stable): (Cap, Option<f64>)) -> Vec<(i64, Cap, f64)> {
+    let Some(&(_, then, then_stable)) = days.iter().filter(|d| d.0 <= recorded).next_back() else { return Vec::new() };
+    let ratio = |now: f64, then: f64| if now > 0.0 && then > 0.0 { now / then } else { 1.0 };
+    let r = Cap {
+        total: ratio(cap.total, then.total),
+        btc: ratio(cap.btc, then.btc),
+        eth: ratio(cap.eth, then.eth),
+        usdt: ratio(cap.usdt, then.usdt),
+        top10: 1.0,
+    };
+    let rs = stable.map_or(1.0, |s| ratio(s, then_stable));
+    days.into_iter()
+        .filter(|d| d.0 < recorded)
+        .map(|(at, c, s)| (at, Cap { total: c.total * r.total, btc: c.btc * r.btc, eth: c.eth * r.eth, usdt: c.usdt * r.usdt, top10: 0.0 }, s * rs))
+        .collect()
+}
+
+/// CoinMarketCap's daily figures: each day's total worth, and Bitcoin's and
+/// Ether's from their shares (Tether's is filled in from DefiLlama).
+fn cap_days(v: &Value) -> Vec<(i64, Cap)> {
+    let Some(quotes) = v["data"]["quotes"].as_array() else { return Vec::new() };
+    quotes
+        .iter()
+        .filter_map(|q| {
+            let at = parse_iso(q["timestamp"].as_str()?.get(..19)?)?;
+            let total = q["quote"]["USD"]["total_market_cap"].as_f64().filter(|t| *t > 0.0)?;
+            let share = |key: &str| q[key].as_f64().map(|p| p * total / 100.0);
+            Some((at, Cap { total, btc: share("btc_dominance")?, eth: share("eth_dominance")?, usdt: 0.0, top10: 0.0 }))
+        })
+        .collect()
+}
+
+/// DefiLlama's stablecoin history: dollars in circulation by day since the epoch.
+fn pegged_days(v: &Value) -> HashMap<i64, f64> {
+    let Some(days) = v.as_array() else { return HashMap::new() };
+    days.iter()
+        .filter_map(|d| {
+            let at = d["date"].as_str().and_then(|t| t.parse::<i64>().ok()).or_else(|| d["date"].as_i64())?;
+            let worth = d["totalCirculatingUSD"]["peggedUSD"].as_f64().filter(|w| *w > 0.0)?;
+            Some((at.div_euclid(86_400), worth))
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -567,17 +804,28 @@ impl Indices {
                 step.opening("open_time")
             )
         };
+        if let Source::Filed = s.source {
+            let length = Interval::parse(interval).ok_or_else(|| ApiError::bad_request("no such bar length"))?;
+            let bars = self.ihsg.bars(length, start, end, limit as usize);
+            let bars = bars.iter().map(|c| Value::from(vec![c.open_time as f64, s.round(c.open), s.round(c.high), s.round(c.low), s.round(c.close), c.volume])).collect();
+            return Ok(self.answer(key, generation, bars));
+        }
         let client = self.pool.get().await?;
         let rows = match s.source {
             Source::Cap(_) if hourly => client.query(&rolled("index_hour"), &[&from, &to, &s.symbol]).await?,
             Source::Cap(expr) => client.query(&points("market_cap", expr, ""), &[&from, &to]).await?,
             Source::Quoted if intraday => client.query(&points("index_tick", "value", "AND symbol = $3"), &[&from, &to, &s.symbol]).await?,
             Source::Quoted => client.query(&rolled("index_bar"), &[&from, &to, &s.symbol]).await?,
+            Source::Filed => unreachable!("answered from memory above"),
         };
-        let mut bars: Vec<Value> = rows
+        let mut ohlc: Vec<(i64, f64, f64, f64, f64)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))).collect();
+        if let Source::Cap(_) = s.source {
+            from_last_close(&mut ohlc);
+        }
+        let mut bars: Vec<Value> = ohlc
             .iter()
-            .filter(|r| start.is_none_or(|start| r.get::<_, i64>(0) >= start) && end.is_none_or(|end| r.get::<_, i64>(0) <= end))
-            .map(|r| Value::from(vec![r.get::<_, i64>(0) as f64, s.round(r.get(1)), s.round(r.get(2)), s.round(r.get(3)), s.round(r.get(4)), 0.0]))
+            .filter(|b| start.is_none_or(|start| b.0 >= start) && end.is_none_or(|end| b.0 <= end))
+            .map(|b| Value::from(vec![b.0 as f64, s.round(b.1), s.round(b.2), s.round(b.3), s.round(b.4), 0.0]))
             .collect();
         let keep = limit as usize;
         if start.is_some() {
@@ -585,6 +833,11 @@ impl Indices {
         } else if bars.len() > keep {
             bars.drain(..bars.len() - keep);
         }
+        Ok(self.answer(key, generation, bars))
+    }
+
+    /// `bars` as JSON, kept for the next to ask the same.
+    fn answer(&self, key: String, generation: u64, bars: Vec<Value>) -> Bytes {
         // A tree of numbers always serialises.
         let body = Bytes::from(serde_json::to_vec(&Value::Array(bars)).unwrap_or_default());
         let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
@@ -592,7 +845,7 @@ impl Indices {
             answers.clear();
         }
         answers.insert(key, (generation, body.clone()));
-        Ok(body)
+        body
     }
 }
 
@@ -617,6 +870,10 @@ pub struct Ask {
 /// bars, as the exchanges answer theirs (see `Indices::bars`).
 pub async fn candles(State(state): State<AppState>, Query(ask): Query<Ask>) -> ApiResult<Response> {
     let s = series(&ask.symbol).ok_or_else(|| ApiError::bad_request("no such index"))?;
+    // Told to a chart; `latest` answers a watchlist's other indices instead, with none of its bars.
+    if matches!(s.source, Source::Filed) && !matches!(ask.interval.as_str(), "1d" | "1w" | "1M") {
+        return Err(ApiError::bad_request("IHSG has daily bars only: choose 1D or longer"));
+    }
     Ok(json(state.indices.bars(s, &ask.interval, ask.start, ask.end, ask.limit.unwrap_or(500)).await?))
 }
 
@@ -646,6 +903,42 @@ pub async fn latest(State(state): State<AppState>, Query(ask): Query<Latest>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_year_before_reads_coinmarketcap_and_defillama() {
+        let caps: Value = serde_json::from_str(
+            r#"{"data": {"quotes": [{"timestamp": "2025-12-10T00:00:00.000Z", "btc_dominance": 60.0, "eth_dominance": 10.0,
+                "quote": {"USD": {"total_market_cap": 2000.0}}}, {"timestamp": "2025-12-11T00:00:00.000Z", "quote": {"USD": {}}}]}}"#,
+        )
+        .unwrap();
+        let days = cap_days(&caps);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].0, parse_iso("2025-12-10").unwrap());
+        assert_eq!((days[0].1.total, days[0].1.btc, days[0].1.eth), (2000.0, 1200.0, 200.0));
+        let pegged: Value = serde_json::from_str(r#"[{"date": "1765324800", "totalCirculatingUSD": {"peggedUSD": 180.5}}, {"date": "1765411200", "totalCirculatingUSD": {}}]"#).unwrap();
+        let pegged = pegged_days(&pegged);
+        assert_eq!(pegged.get(&(parse_iso("2025-12-10").unwrap() / DAY)), Some(&180.5));
+        assert_eq!(pegged.len(), 1);
+    }
+
+    #[test]
+    fn the_year_before_meets_the_recording() {
+        let cap = |total: f64| Cap { total, btc: total / 2.0, eth: total / 10.0, usdt: total / 20.0, top10: 0.0 };
+        let days = vec![(0, cap(100.0), 10.0), (DAY, cap(200.0), 20.0), (2 * DAY, cap(400.0), 40.0)];
+        let joint = (Cap { total: 300.0, btc: 150.0, eth: 30.0, usdt: 15.0, top10: 1.0 }, Some(30.0));
+        let rows = met(days, DAY + HOUR, joint);
+        assert_eq!(rows.len(), 2);
+        let (at, c, s) = rows[1];
+        assert_eq!((at, c.total, c.btc, c.eth, c.usdt, s), (DAY, 300.0, 150.0, 30.0, 15.0, 30.0));
+        assert_eq!((rows[0].1.total, rows[0].1.btc, rows[0].2), (150.0, 75.0, 15.0));
+    }
+
+    #[test]
+    fn a_worth_opens_where_it_last_closed() {
+        let mut bars = vec![(0, 5.0, 5.0, 5.0, 5.0), (1, 7.0, 7.0, 7.0, 7.0), (2, 6.0, 6.5, 5.5, 6.0)];
+        from_last_close(&mut bars);
+        assert_eq!(bars, vec![(0, 5.0, 5.0, 5.0, 5.0), (1, 5.0, 7.0, 5.0, 7.0), (2, 7.0, 7.0, 5.5, 6.0)]);
+    }
 
     #[test]
     fn dates_count_from_the_epoch() {
@@ -682,22 +975,51 @@ mod tests {
         let (at, cap) = market_cap(&data).unwrap();
         assert_eq!(at, 1_792_235_000_000);
         assert_eq!(cap, Cap { total: 2000.0, btc: 1200.0, eth: 200.0, usdt: 100.0, top10: 1740.0 });
+        // The hours CoinGecko counts the loan pool in: out of the total and the ten largest.
+        let counted: Value = serde_json::from_str(
+            r#"{"total_market_cap": {"usd": 2000.0}, "updated_at": 1792235000,
+                "market_cap_percentage": {"btc": 60.0, "eth": 10.0, "usdt": 5.0, "figr_heloc": 4.0, "bnb": 3.0, "xrp": 2.0, "usdc": 2.0, "sol": 2.0, "trx": 1.0, "doge": 1.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(market_cap(&counted).unwrap().1, Cap { total: 1920.0, btc: 1200.0, eth: 200.0, usdt: 100.0, top10: 1720.0 });
     }
 
     #[test]
-    fn the_coins_carry_coingecko_s_figures_between_its_updates() {
+    fn a_coin_listed_above_bitcoin_is_left_out() {
         let list: Value = serde_json::from_str(
-            r#"[{"id": "bitcoin", "market_cap": 1600.0}, {"id": "ethereum", "market_cap": 300.0}, {"id": "tether", "market_cap": 100.0}, {"id": "dust", "market_cap": null}]"#,
+            r#"[{"id": "bitcoin", "market_cap": 1600.0}, {"id": "ethereum", "market_cap": 300.0}, {"id": "tether", "market_cap": 100.0},
+                {"id": "dust", "market_cap": null}, {"id": "glitch", "market_cap": 235000000.0}, {"id": "figure-heloc", "market_cap": 29.0}]"#,
         )
         .unwrap();
-        let then = coins_of(&list).unwrap();
-        assert_eq!(then, Coins { all: 2000.0, btc: 1600.0, eth: 300.0, usdt: 100.0, top10: 2000.0 });
-        let anchor = Anchor { at: 0, cap: Cap { total: 2100.0, btc: 1590.0, eth: 310.0, usdt: 100.0, top10: 2050.0 }, coins: then };
-        // Bitcoin up 10%, the rest still.
-        let now = Coins { all: 2160.0, btc: 1760.0, ..then };
-        let cap = anchor.now(&now);
-        assert!((cap.total - 2268.0).abs() < 1e-9 && (cap.btc - 1749.0).abs() < 1e-9, "{cap:?}");
-        assert_eq!((cap.eth, cap.usdt), (310.0, 100.0), "the parts that did not move stay as CoinGecko had them");
+        assert_eq!(coins_of(&list), Some(Coins { all: 2000.0, btc: 1600.0, eth: 300.0, usdt: 100.0, top10: 2000.0 }));
+        let no_tether: Value = serde_json::from_str(r#"[{"id": "bitcoin", "market_cap": 1600.0}, {"id": "ethereum", "market_cap": 300.0}]"#).unwrap();
+        assert_eq!(coins_of(&no_tether), None, "a list missing a part is no list");
+    }
+
+    #[test]
+    fn coingecko_s_recounts_move_no_bar() {
+        let coins = Coins { all: 2000.0, btc: 1000.0, eth: 200.0, usdt: 100.0, top10: 1600.0 };
+        let figures = |total: f64, btc: f64| Cap { total, btc, eth: 200.0, usdt: 100.0, top10: 1600.0 };
+        let mut scale = Scale::default();
+        // Most of the day CoinGecko counts the whole at 0.97 of the coins; for a few hours at 0.99.
+        for (i, total) in [1940.0, 1940.0, 1980.0, 1940.0, 1980.0, 1940.0, 1940.0].into_iter().enumerate() {
+            scale.add(i as i64 * 10 * MINUTE, &figures(total, 1000.0), &coins);
+        }
+        let cap = scale.median().unwrap().of(&Coins { all: 2200.0, btc: 1100.0, ..coins });
+        assert!((cap.total - 2134.0).abs() < 1e-9 && (cap.btc - 1100.0).abs() < 1e-9, "{cap:?}");
+        // The same figures again are no new update; a day on, the first are let go.
+        scale.add(6 * 10 * MINUTE, &figures(2000.0, 1000.0), &coins);
+        assert_eq!(scale.ratios.len(), 7);
+        scale.add(DAY + 25 * MINUTE, &figures(1980.0, 1000.0), &coins);
+        assert_eq!(scale.ratios.len(), 5);
+    }
+
+    #[test]
+    fn a_minute_far_from_the_last_is_out_of_line() {
+        let last = Cap { total: 1750.0, btc: 968.0, eth: 180.0, usdt: 171.0, top10: 1500.0 };
+        assert!(!out_of_line(&last, &Cap { total: 1760.0, btc: 975.0, ..last }));
+        assert!(out_of_line(&last, &Cap { total: 237_553.0, ..last }));
+        assert!(out_of_line(&last, &Cap { btc: 11.0, ..last }));
     }
 
     #[test]

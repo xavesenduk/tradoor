@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Binance spot and USDⓈ-M perpetuals.
 
 use std::collections::HashMap;
@@ -6,7 +9,7 @@ use serde_json::Value;
 use tradoor_codec::Period;
 use tradoor_core::Interval;
 
-use crate::catalog::{num, tick_decimals, Product};
+use crate::catalog::{num, tick_decimals, tradfi_class, Product};
 use crate::kline::OwnedKline;
 use crate::{shape, Kind, MarketRef, Venue, VenueError};
 
@@ -167,7 +170,8 @@ pub fn parse_products(venue: Venue, info: &str, tickers: Option<&str>) -> Result
         .filter(|s| s.get("status").and_then(Value::as_str) == Some("TRADING"))
         .filter(|s| match venue.kind() {
             Kind::Spot => s.get("isSpotTradingAllowed").and_then(Value::as_bool) != Some(false),
-            Kind::Perp => s.get("contractType").and_then(Value::as_str) == Some("PERPETUAL"),
+            // `TRADIFI_PERPETUAL` is gold's and silver's (XAUUSDT, XAGUSDT).
+            Kind::Perp => matches!(s.get("contractType").and_then(Value::as_str), Some("PERPETUAL" | "TRADIFI_PERPETUAL")),
         })
         .filter_map(|s| {
             let symbol = s.get("symbol")?.as_str()?;
@@ -187,15 +191,159 @@ pub fn parse_products(venue: Venue, info: &str, tickers: Option<&str>) -> Result
                 quote_volume_24h: t.and_then(|t| num(t.get("quoteVolume"))),
                 last_price: t.and_then(|t| num(t.get("lastPrice"))),
                 change_pct: t.and_then(|t| num(t.get("priceChangePercent"))),
+                class: s.get("underlyingType").and_then(Value::as_str).and_then(|u| {
+                    let hint = match u {
+                        "COIN" => return None,
+                        "COMMODITY" => "commodity",
+                        "INDEX" => "index",
+                        "FX" => "forex",
+                        _ => "stock",
+                    };
+                    Some(tradfi_class(s.get("baseAsset")?.as_str()?, s.get("quoteAsset")?.as_str()?, hint))
+                }),
             })
         })
         .collect())
+}
+
+/// What Binance holds a USDT perpetual's orders to: its price step, its size step and least size, and the
+/// least an order is worth. Training trades every one of them at these rules.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerpRules {
+    pub symbol: String,
+    /// The coin, as charts name it: `BTC`, `1000PEPE`.
+    pub base: String,
+    pub tick: f64,
+    pub step: f64,
+    pub min_qty: f64,
+    pub min_notional: f64,
+}
+
+/// The USDT perpetuals trading now, and their rules, from the same `exchangeInfo` the catalogue reads.
+pub fn parse_perp_rules(info: &str) -> Result<Vec<PerpRules>, VenueError> {
+    let info: Value = serde_json::from_str(info)?;
+    if let Some(err) = api_error(&info) {
+        return Err(err);
+    }
+    let symbols = info.get("symbols").and_then(Value::as_array).ok_or_else(|| shape("exchangeInfo.symbols"))?;
+    let filter = |s: &Value, kind: &str, key: &str| -> Option<f64> {
+        s.get("filters")?.as_array()?.iter().find(|f| f.get("filterType").and_then(Value::as_str) == Some(kind))?.get(key)?.as_str()?.parse().ok()
+    };
+    Ok(symbols
+        .iter()
+        .filter(|s| s.get("status").and_then(Value::as_str) == Some("TRADING"))
+        .filter(|s| s.get("quoteAsset").and_then(Value::as_str) == Some("USDT"))
+        .filter(|s| matches!(s.get("contractType").and_then(Value::as_str), Some("PERPETUAL" | "TRADIFI_PERPETUAL")))
+        .filter_map(|s| {
+            let rules = PerpRules {
+                symbol: s.get("symbol")?.as_str()?.to_string(),
+                base: s.get("baseAsset")?.as_str()?.to_string(),
+                tick: filter(s, "PRICE_FILTER", "tickSize")?,
+                step: filter(s, "LOT_SIZE", "stepSize")?,
+                min_qty: filter(s, "LOT_SIZE", "minQty").unwrap_or(0.0),
+                min_notional: filter(s, "MIN_NOTIONAL", "notional").unwrap_or(5.0),
+            };
+            (rules.tick > 0.0 && rules.step > 0.0).then_some(rules)
+        })
+        .collect())
+}
+
+
+// ---------------------------------------------------------------- trades
+
+pub use trades::TRADES;
+/// What another exchange that speaks as this one does borrows.
+pub(crate) use trades as trades_as_binance;
+
+/// Its public trade stream (see feed): addresses, frames, and the trade read from one.
+pub(crate) mod trades {
+    use serde_json::Value;
+
+    use crate::feed::{no_ping, no_reply, num, Print, TradeFeed};
+    use crate::Venue;
+
+    pub const TRADES: TradeFeed = TradeFeed { urls, subscribe, ping: no_ping, reply: no_reply, gzipped: false, most_symbols: usize::MAX, read };
+
+    fn urls(venue: Venue) -> &'static [&'static str] {
+        if venue == Venue::BinancePerp { &["wss://fstream.binance.com/market/ws", "wss://fstream.binance.com/ws"] } else { &["wss://stream.binance.com:9443/ws", "wss://data-stream.binance.vision/ws"] }
+    }
+
+    /// Aster speaks as Binance does, and asks the same way.
+    pub fn subscribe(_: Venue, symbols: &[String]) -> Vec<String> {
+        let params: Vec<String> = symbols.iter().map(|s| format!("\"{}@aggTrade\"", s.to_lowercase())).collect();
+        vec![format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":1}}", params.join(","))]
+    }
+
+    pub fn read<'a>(_: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>) {
+        if frame["e"] != "aggTrade" {
+            return;
+        }
+        let (Some(symbol), Some(price), Some(qty)) = (frame["s"].as_str(), num(&frame["p"]), num(&frame["q"])) else { return };
+        // `m` is whether the BUYER was the maker, so the taker bought when it is false.
+        into.push(Print { symbol, price, qty, buy: frame["m"] == false, at: frame["T"].as_i64().unwrap_or_default() });
+    }
+}
+
+// ---------------------------------------------------------- liquidations
+
+pub use liquidations::LIQUIDATIONS;
+
+/// Its public liquidation stream (see feed). Binance pings every three minutes and drops a socket after a day.
+pub(crate) mod liquidations {
+    use serde_json::{json, Value};
+
+    use crate::feed::{Hit, Lookup, LiquidationFeed, number};
+
+    pub const LIQUIDATIONS: LiquidationFeed = LiquidationFeed::new("binance-perp", "wss://fstream.binance.com/market/ws", subscribe, parse);
+
+    pub fn subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
+        let params: Vec<String> = tickers.iter().map(|t| format!("{}@forceOrder", t.to_lowercase())).collect();
+        vec![json!({ "method": "SUBSCRIBE", "params": params, "id": 1 }).to_string()]
+    }
+
+    /// Binance's `forceOrder`: one order a message. `p` is the limit the order was
+    /// pushed through the book at, a percent or more off the market; `ap` is what
+    /// it filled at, and is the price kept. A forced SELL closes a long.
+    pub fn parse(text: &str, _: &Lookup) -> Vec<Hit> {
+        force_order(text, "binance-perp")
+    }
+
+    pub fn force_order(text: &str, venue: &'static str) -> Vec<Hit> {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+        if v["e"] != "forceOrder" {
+            return Vec::new();
+        }
+        let o = &v["o"];
+        let price = number(&o["ap"]).filter(|p| *p > 0.0).or_else(|| number(&o["p"]));
+        match (o["s"].as_str(), o["T"].as_i64(), price, number(&o["q"])) {
+            (Some(symbol), Some(time), Some(price), Some(qty)) if price > 0.0 && qty > 0.0 => {
+                vec![Hit { venue, symbol: symbol.to_string(), time, price, qty, long: o["S"] == "SELL" }]
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tradoor_core::time::parse_iso;
+
+    #[test]
+    fn reads_a_perpetuals_rules_and_leaves_the_rest() {
+        let info = r#"{"symbols":[
+            {"symbol":"1000PEPEUSDT","status":"TRADING","contractType":"PERPETUAL","baseAsset":"1000PEPE","quoteAsset":"USDT","filters":[
+                {"filterType":"PRICE_FILTER","tickSize":"0.0000001","minPrice":"0.0000001"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1"},{"filterType":"MIN_NOTIONAL","notional":"5"}]},
+            {"symbol":"BTCUSDT_261225","status":"TRADING","contractType":"CURRENT_QUARTER","baseAsset":"BTC","quoteAsset":"USDT","filters":[
+                {"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001"}]},
+            {"symbol":"OLDUSDT","status":"SETTLING","contractType":"PERPETUAL","baseAsset":"OLD","quoteAsset":"USDT","filters":[]},
+            {"symbol":"BTCUSDC","status":"TRADING","contractType":"PERPETUAL","baseAsset":"BTC","quoteAsset":"USDC","filters":[
+                {"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001"}]}
+        ]}"#;
+        let rules = parse_perp_rules(info).unwrap();
+        assert_eq!(rules, vec![PerpRules { symbol: "1000PEPEUSDT".into(), base: "1000PEPE".into(), tick: 0.0000001, step: 1.0, min_qty: 1.0, min_notional: 5.0 }]);
+        assert!(parse_perp_rules(r#"{"code":-1121,"msg":"Invalid symbol."}"#).is_err());
+    }
 
     #[test]
     fn urls() {
@@ -239,10 +387,11 @@ mod tests {
         let info = r#"{"symbols":[
             {"symbol":"BTCUSDT","status":"TRADING","contractType":"PERPETUAL","baseAsset":"BTC","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.10"}]},
             {"symbol":"BTCUSDT_261225","status":"TRADING","contractType":"CURRENT_QUARTER","baseAsset":"BTC","quoteAsset":"USDT","filters":[]},
+            {"symbol":"XAUUSDT","status":"TRADING","contractType":"TRADIFI_PERPETUAL","baseAsset":"XAU","quoteAsset":"USDT","filters":[]},
             {"symbol":"OLDUSDT","status":"SETTLING","contractType":"PERPETUAL","baseAsset":"OLD","quoteAsset":"USDT","filters":[]}]}"#;
         let tickers = r#"[{"symbol":"BTCUSDT","lastPrice":"77223.8","priceChangePercent":"-1.25","quoteVolume":"12345678.9"}]"#;
         let products = parse_products(Venue::BinancePerp, info, Some(tickers)).unwrap();
-        assert_eq!(products.len(), 1);
+        assert_eq!(products.iter().map(|p| p.symbol.as_str()).collect::<Vec<_>>(), ["BTCUSDT", "XAUUSDT"]);
         let p = &products[0];
         assert_eq!((p.market.as_str(), p.price_decimals, p.last_price, p.change_pct), ("binance-perp:BTCUSDT", Some(1), Some(77223.8), Some(-1.25)));
     }

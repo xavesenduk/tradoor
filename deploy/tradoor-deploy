@@ -4,13 +4,21 @@
 # in ~tradoor-deploy/.ssh/authorized_keys starts with
 #   restrict,command="/usr/local/bin/tradoor-deploy"
 # CI sends the commit, the registry user and the site address; the job's registry
-# token comes on stdin. The image and compose.yml are both taken from that commit,
-# and only a commit already on main is taken, so a stolen key can do no more than
-# deploy tradoor again at a commit of main.
+# token comes on stdin. Only a commit already on main is taken, so a stolen key can
+# do no more than deploy tradoor again at a commit of main.
+#
+# compose.yml is never taken from the commit. It says what the containers may touch
+# on this host, and whoever may write it is root here, so the one that runs is
+# /etc/tradoor/compose.yml, root-owned and installed by hand. When a commit's differs
+# (comments aside) the deploy stops before it changes anything: read what changed,
+# install it as root, then run the deploy again:
+#   ssh <root@server> 'cat > /etc/tradoor/compose.yml' < deploy/compose.yml
 set -euo pipefail
 REPO=tradoor-terminal/tradoor
 IMAGE=ghcr.io/$REPO
 DIR=/var/www/tradoor
+COMPOSE=/etc/tradoor/compose.yml
+dc() { docker compose --project-directory "$DIR" -f "$COMPOSE" "$@"; }
 
 # Through the key the words come in SSH_ORIGINAL_COMMAND; run by hand, as arguments.
 read -r -a words <<< "${SSH_ORIGINAL_COMMAND:-$*}"
@@ -28,14 +36,19 @@ if [ -n "$site" ] && ! [[ $site =~ ^https://(tradoorterminal\.com|tradoor\.rsali
 status=$(curl -fsS --max-time 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/compare/main...$sha" | sed -n 's/^  "status": "\([a-z]*\)".*/\1/p')
 if [ "$status" != identical ] && [ "$status" != behind ]; then echo "$sha is not on main (${status:-no answer})" >&2; exit 3; fi
 
+if [ "$(stat -c %u "$COMPOSE")" != 0 ] || [ -w "$COMPOSE" ]; then echo "$COMPOSE must be root's, and only root's to write" >&2; exit 4; fi
+theirs=$(curl -fsS --max-time 30 "https://raw.githubusercontent.com/$REPO/$sha/deploy/compose.yml")
+plain() { grep -vE '^[[:space:]]*(#|$)'; }
+if ! diff -u --label "on this server" --label "in $sha" <(plain < "$COMPOSE") <(plain <<< "$theirs"); then
+  echo "compose.yml in this commit is not the one installed here. Nothing was changed: its owner installs it by hand, then this runs again." >&2
+  exit 4
+fi
+
 cd "$DIR"
 trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
 token=$(head -c 8192)
 if [ -n "$token" ]; then printf '%s' "$token" | docker login ghcr.io -u "$user" --password-stdin >/dev/null; fi
 unset token
-
-curl -fsS --max-time 30 "https://raw.githubusercontent.com/$REPO/$sha/deploy/compose.yml" -o compose.yml.new
-mv compose.yml.new compose.yml
 
 # Pin the exact image, so a rollback is one line in .env.
 sed -i '/^TRADOOR_IMAGE=/d' .env
@@ -46,8 +59,8 @@ if [ -n "$site" ]; then
   echo "TRADOOR_SITE_URL=$site" >> .env
 fi
 
-docker compose pull server
-docker compose up -d --remove-orphans
+dc pull server
+dc up -d --remove-orphans
 
 port="$(sed -n 's/^TRADOOR_PORT=//p' .env)"
 for _ in $(seq 60); do
@@ -60,6 +73,6 @@ for _ in $(seq 60); do
   fi
   sleep 2
 done
-docker compose ps
-docker compose logs --tail=80 server
+dc ps
+dc logs --tail=80 server
 exit 1

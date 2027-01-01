@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto and contributors, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * What the DOM and tape panels share: a canvas that fills its box at the
  * screen's density and is drawn on animation frames, only when something
@@ -5,6 +8,9 @@
  * Both redraw many times a second, which a table of elements would not take.
  */
 import { onCleanup } from 'solid-js';
+import { watchPixels } from '../lib/pixel-size';
+import { banded, decimalsOf, type Band } from '../lib/format';
+import { UI_THEME } from '../lib/theme';
 import type { SizeUnit } from '../workspace/model';
 
 export interface Canvas {
@@ -23,17 +29,15 @@ export function useCanvas(host: HTMLElement, canvas: HTMLCanvasElement, draw: (c
   let forced = true;
   let last = 0;
   const ctx = canvas.getContext('2d', { alpha: false });
-  const observer = new ResizeObserver(() => {
-    width = host.clientWidth;
-    height = host.clientHeight;
-    dpr = devicePixelRatio || 1;
+  // In the screen's own pixels, so the rows' text is drawn 1:1 at any scaling (see lib/pixel-size).
+  const unwatch = watchPixels(host, (s) => {
+    ({ width, height, dpr } = s);
     canvas.width = Math.max(1, Math.round(width * dpr));
     canvas.height = Math.max(1, Math.round(height * dpr));
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
     forced = true;
   });
-  observer.observe(host);
   let frame = requestAnimationFrame(function loop(t) {
     frame = requestAnimationFrame(loop);
     if (!ctx || width === 0 || height === 0) return;
@@ -45,7 +49,7 @@ export function useCanvas(host: HTMLElement, canvas: HTMLCanvasElement, draw: (c
   });
   onCleanup(() => {
     cancelAnimationFrame(frame);
-    observer.disconnect();
+    unwatch();
   });
   return { redraw: () => (forced = true) };
 }
@@ -79,17 +83,21 @@ export function palette(el: Element): Palette {
   };
 }
 
+/** The page's own colours as `theme` has them, by the name each has in a `Palette`. */
+export const pageColors = (theme: Record<string, string | undefined>): Partial<Palette> => Object.fromEntries(UI_THEME.map((t) => [t.name.slice(3), theme[t.name] || t.value]));
+
+/**
+ * The palette of a theme just picked. The page's CSS takes a new theme only after everything worked out from it has run
+ * again: read off the page there, the colours are still those of the theme before.
+ */
+export const themed = (theme: Record<string, string | undefined>): Palette => ({ ...palette(document.documentElement), ...pageColors(theme) });
+
+const SIZES: readonly Band[] = [[1e9, 1e9, 2, 'B'], [1e7, 1e6, 1, 'M'], [1e6, 1e6, 2, 'M'], [1e4, 1e3, 0, 'K'], [1e3, 1e3, 1, 'K'], [100, 1, 0, ''], [10, 1, 1, ''], [0, 1, 2, '']];
+
 /** A size in a few characters: `0.0042`, `12.5`, `3.4K`, `1.25M`. */
 export function compact(v: number): string {
   const abs = Math.abs(v);
-  if (abs >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
-  if (abs >= 1e7) return `${(v / 1e6).toFixed(1)}M`;
-  if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
-  if (abs >= 1e4) return `${(v / 1e3).toFixed(0)}K`;
-  if (abs >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
-  if (abs >= 100) return v.toFixed(0);
-  if (abs >= 10) return v.toFixed(1);
-  if (abs >= 1) return v.toFixed(2);
+  if (abs >= 1) return banded(v, SIZES);
   if (abs === 0) return '0';
   return String(Number(v.toPrecision(2)));
 }
@@ -99,10 +107,7 @@ export const sized = (qty: number, price: number, unit: SizeUnit): number => (un
 
 /** Decimals a price needs at this step: `0.5` one, `0.01` two, `5` none. */
 export function stepDecimals(step: number): number {
-  const s = String(Number(step.toPrecision(8)));
-  const dot = s.indexOf('.');
-  if (s.includes('e-')) return Number(s.split('e-')[1]);
-  return dot === -1 ? 0 : s.length - dot - 1;
+  return decimalsOf(Number(step.toPrecision(8)));
 }
 
 /** The filter's choices, in dollars. */

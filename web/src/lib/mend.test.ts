@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 import { assert, assertEquals, assertStringIncludes } from 'jsr:@std/assert@1';
 import { lostLines, restoreLines } from './frost-repair.ts';
@@ -41,6 +44,12 @@ Deno.test('Pine’s leftovers written as Frost Script', () => {
   assertStringIncludes(t, 'mark(crossover(close, ema(close, 9)), "Up", below, lime)');
   assert(m.left.some((l) => l.startsWith('label.new')), 'what it cannot carry over is said');
   assert(!t.includes('indicator('));
+});
+
+Deno.test('plotcandle and plotbar written as candles and ohlc', () => {
+  const t = pineLeftovers(['plotcandle(open, high, low, close, title="Title", color=close >= open ? color.green : color.red, wickcolor=color.gray, bordercolor=na)', 'plotbar(o, h, l, c, "Bars", color.blue)'].join('\n')).text;
+  assertStringIncludes(t, 'candles(open, high, low, close, "Title", color = close >= open ? green : red, wickcolor = gray, bordercolor = na)');
+  assertStringIncludes(t, 'ohlc(o, h, l, c, "Bars", color = blue)');
 });
 
 Deno.test('a strategy’s orders, functions and switch', () => {

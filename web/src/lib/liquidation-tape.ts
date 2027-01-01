@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A ticker's liquidation tape, owned by the page rather than by a panel.
  * Where the server follows the ticker the tape is its live feed, every
- * exchange it listens to; elsewhere the page listens to Binance and Bybit.
+ * exchange it listens to; elsewhere the page listens to every perpetual exchange
+ * that publishes them (Binance and Bybit here, the rest in liquidation-direct).
  * Switching tabs unmounts a panel; its tape must still be there when it comes
  * back, with what happened meanwhile. Once no panel has shown a tape for half
  * an hour its sockets close. A reload starts every tape over — the server keeps
@@ -108,6 +112,7 @@ function open(market: string): Entry {
     );
   });
 
+  /** Every exchange from the page's own sockets, when the server's feed is not there. */
   const listenDirectly = () => void catalog()
     .then(
       (c) => ({ list: liquidationVenues(market, c.products), last: c.byMarket.get(market)?.lastPrice ?? 0 }),
@@ -123,6 +128,16 @@ function open(market: string): Entry {
           continue;
         }
         setStatus(v.venue, 'connecting');
+        if (ref.venue !== 'binance-perp' && ref.venue !== 'bybit-perp') {
+          // The other exchanges' readers load with the first coin that needs them.
+          const market = v.market!;
+          let off: (() => void) | null = null;
+          offs.push(() => off?.());
+          void import('./liquidation-direct').then((d) => {
+            if (!closed) off = d.listen(market, (time, price, qty, long) => add(v.venue, time, price, qty, long), (s) => setStatus(v.venue, s));
+          });
+          continue;
+        }
         offs.push(
           hub.subscribe(
             ref.venue,

@@ -1,10 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Frost Scripts: the indicators accounts write, kept on the server so they follow
 //! their author to every device. Only an account writes one — a browser that has
 //! not signed in with Telegram reads the examples and nothing more.
 //!
 //! A script is kept as its text and checked here by the formula crate itself
 //! (crates/frost-script), the one the browser runs it with: whether it checks is kept
-//! beside it. Nothing of it runs on the server. The moderator, holding the admin
+//! beside it. A public one is run here for its card in the Community's showcase
+//! (`showcase`), and one an alert asks for as its bars close (`rule_watch`), each
+//! within a bound of steps. The moderator, holding the admin
 //! key, lists every script and can remove one — kept, with why, but run for no
 //! one — restore it, or delete it.
 //!
@@ -29,9 +34,11 @@ const MAX_NAME: usize = 40;
 const MAX_WHY: usize = 200;
 /// Scripts the moderator's list shows at once, newest first.
 const MAX_LISTED: i64 = 300;
+/// Scripts read for the flagged ones alone: every one there is, in practice.
+const MAX_FLAG_SCAN: i64 = 5000;
 const DAY_MS: i64 = 86_400_000;
 /// Public scripts the Community lists at once, the last changed first.
-const MAX_COMMUNITY: i64 = 500;
+pub const MAX_COMMUNITY: i64 = 500;
 /// A description, in characters: at most, and at least to share the script.
 const MAX_ABOUT: usize = 1000;
 const SHARED_ABOUT: usize = 30;
@@ -81,7 +88,7 @@ fn previewed(p: &Preview) -> Option<(String, String, String)> {
 }
 
 /// The preview of a row's three columns, as the browser reads it.
-fn preview_json(market: Option<String>, timeframe: Option<String>, inputs: Option<String>) -> Value {
+pub fn preview_json(market: Option<String>, timeframe: Option<String>, inputs: Option<String>) -> Value {
     match (market, timeframe) {
         (Some(market), Some(timeframe)) => {
             let inputs: Vec<f64> = inputs.unwrap_or_default().split(':').filter_map(|v| v.parse().ok()).collect();
@@ -170,7 +177,7 @@ async fn may_publish(client: &deadpool_postgres::Client, owner: &str, public: bo
     if about.chars().count() < SHARED_ABOUT {
         return Err(ApiError::bad_request(format!("describe it first, in {SHARED_ABOUT} characters at least: what it shows, and how to read it")));
     }
-    if crate::username::of(client, owner).await?.is_none() {
+    if crate::username::ensure(client, owner).await?.is_none() {
         return Err(ApiError::bad_request("choose your username first, in Settings: public scripts are shared under it"));
     }
     if !checks {
@@ -275,6 +282,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body
             &[&id, &owner, &name, &body.source, &checks, &now, &body.public.unwrap_or(false), &about, &pm, &pt, &pi],
         )
         .await?;
+    state.showcase.changed();
     Ok(Json(row(&r)))
 }
 
@@ -302,6 +310,7 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
             &[&id, &owner, &name, &body.source, &checks, &now_ms(), &body.public, &about, &pm, &pt, &pi],
         )
         .await?;
+    state.showcase.changed();
     match r {
         Some(r) => Ok(Json(row(&r))),
         None => Err(ApiError::not_found("no such script of yours, or the moderator removed it")),
@@ -312,6 +321,7 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
 pub async fn delete(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let owner = account(&state, &headers)?;
     state.pool.get().await?.execute("DELETE FROM frost_script WHERE id = $1 AND owner = $2", &[&id, &owner]).await?;
+    state.showcase.changed();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -336,6 +346,97 @@ pub async fn counts(state: &AppState, now: i64) -> Value {
 pub struct Listing {
     /// Removed ones alone, or none of them.
     removed: Option<bool>,
+    /// Public ones alone, or private ones alone.
+    public: Option<bool>,
+    /// Flagged ones alone (see `flags`), out of every script and not the newest `MAX_LISTED`.
+    flagged: Option<bool>,
+}
+
+/// Other markets past which a script is flagged: each is read from every reader's own browser.
+const FLAG_MARKETS: usize = 12;
+/// Of the text a flag is raised on, what the moderator is shown.
+const FLAG_TEXT: usize = 80;
+
+/// What readers see of a script besides its drawing: its quoted texts and its comments.
+fn texts(source: &str) -> Vec<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            let start = i + 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+        } else if chars[i] == '"' {
+            i += 1;
+            let mut text = String::new();
+            while i < chars.len() && chars[i] != '"' && chars[i] != '\n' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                }
+                text.push(chars[i]);
+                i += 1;
+            }
+            out.push(text);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out.retain(|t| !t.trim().is_empty());
+    out
+}
+
+/// A Telegram, X or Discord name written out: `@` and four letters or more.
+fn handle(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count() >= 4)
+}
+
+/// Why a moderator should read a script before others run it: a link, a wallet,
+/// a handle or a scammer's phrase in what it shows (its name, description, texts
+/// and comments, with the messenger's own checks), or many other markets read.
+/// Each with the text it was raised on.
+fn flags(name: &str, about: &str, source: &str) -> Vec<Value> {
+    let mut seen: Vec<String> = vec![name.to_string(), about.to_string()];
+    seen.extend(texts(source));
+    let mut out = Vec::new();
+    let checks: [(&str, fn(&str) -> bool); 4] = [("link", crate::messenger::has_link), ("wallet", crate::messenger::wallet), ("handle", handle), ("bait", crate::messenger::bait)];
+    for (kind, hit) in checks {
+        if let Some(t) = seen.iter().find(|t| hit(t)) {
+            let shown: String = t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(FLAG_TEXT).collect();
+            out.push(json!({ "kind": kind, "text": shown }));
+        }
+    }
+    // Run over a few bars, it says which other markets it reads.
+    let t = [0.0, 60_000.0, 120_000.0];
+    let v = [100.0, 101.0, 102.0];
+    let bars = tradoor_frost_script::Bars { time: &t, open: &v, high: &v, low: &v, close: &v, volume: &v, buy: &v, others: &[] };
+    if let Ok(o) = tradoor_frost_script::run(source, &[], &bars, 2) {
+        if o.wanted.len() > FLAG_MARKETS {
+            out.push(json!({ "kind": "markets", "text": format!("reads {} other markets", o.wanted.len()) }));
+        }
+    }
+    out
+}
+
+/// `flags` for each script, off the threads that answer requests, on one thread
+/// with the room `checks` gives a script.
+async fn flagged(scripts: Vec<(String, String, String)>) -> Vec<Vec<Value>> {
+    let n = scripts.len();
+    tokio::task::spawn_blocking(move || {
+        std::thread::Builder::new()
+            .name("frost-flags".into())
+            .stack_size(64 << 20)
+            .spawn(move || scripts.iter().map(|(name, about, source)| flags(name, about, source)).collect::<Vec<_>>())
+            .ok()
+            .and_then(|t| t.join().ok())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| vec![Vec::new(); n])
 }
 
 fn no_store(body: Value) -> Response {
@@ -345,14 +446,23 @@ fn no_store(body: Value) -> Response {
 /// `GET /api/admin/scripts`: every script, the last changed first, with its author's
 /// name — without its text, which `GET /api/admin/scripts/{id}` gives.
 pub async fn moderate_list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<Listing>) -> Response {
-    if let Some(answer) = refused(&state, &headers) {
+    if let Some(answer) = refused(&state, &headers).await {
         return answer;
     }
-    let filter = match q.removed {
-        Some(true) => "WHERE s.removed_at IS NOT NULL",
-        Some(false) => "WHERE s.removed_at IS NULL",
-        None => "",
-    };
+    let mut filter: Vec<&str> = Vec::new();
+    match q.removed {
+        Some(true) => filter.push("s.removed_at IS NOT NULL"),
+        Some(false) => filter.push("s.removed_at IS NULL"),
+        None => {}
+    }
+    match q.public {
+        Some(true) => filter.push("s.public"),
+        Some(false) => filter.push("NOT s.public"),
+        None => {}
+    }
+    let filter = if filter.is_empty() { String::new() } else { format!("WHERE {}", filter.join(" AND ")) };
+    let only_flagged = q.flagged == Some(true);
+    let limit = if only_flagged { MAX_FLAG_SCAN } else { MAX_LISTED };
     let read = async {
         let rows = state
             .pool
@@ -360,19 +470,28 @@ pub async fn moderate_list(State(state): State<AppState>, headers: HeaderMap, Qu
             .await?
             .query(
                 &format!(
-                    "SELECT s.id, s.name, s.checks, s.created_at, s.updated_at, s.removed_at, s.removed_why, length(s.source), a.name, s.owner, s.public, u.name, s.about
+                    "SELECT s.id, s.name, s.checks, s.created_at, s.updated_at, s.removed_at, s.removed_why, length(s.source), a.name, s.owner, s.public, u.name, s.about, s.source
                      FROM frost_script s LEFT JOIN LATERAL (SELECT name FROM account WHERE owner = s.owner ORDER BY since LIMIT 1) a ON true
                      LEFT JOIN account_username u ON u.owner = s.owner
-                     {filter} ORDER BY s.updated_at DESC LIMIT {MAX_LISTED}"
+                     {filter} ORDER BY s.updated_at DESC LIMIT {limit}"
                 ),
                 &[],
             )
             .await?;
         anyhow::Ok(rows)
     };
-    match read.await {
-        Ok(rows) => no_store(json!({
-            "scripts": rows.iter().map(|r| json!({
+    let rows = match read.await {
+        Ok(rows) => rows,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let found = flagged(rows.iter().map(|r| (r.get::<_, String>(1), r.get::<_, String>(12), r.get::<_, String>(13))).collect()).await;
+    no_store(json!({
+        "scripts": rows
+            .iter()
+            .zip(found)
+            .filter(|(_, f)| !only_flagged || !f.is_empty())
+            .take(MAX_LISTED as usize)
+            .map(|(r, f)| json!({
                 "id": r.get::<_, String>(0),
                 "name": r.get::<_, String>(1),
                 "checks": r.get::<_, bool>(2),
@@ -386,15 +505,15 @@ pub async fn moderate_list(State(state): State<AppState>, headers: HeaderMap, Qu
                 "public": r.get::<_, bool>(10),
                 "username": r.get::<_, Option<String>>(11),
                 "about": r.get::<_, String>(12),
-            })).collect::<Vec<_>>(),
-        })),
-        Err(e) => ApiError::from(e).into_response(),
-    }
+                "flags": f,
+            }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 /// `GET /api/admin/scripts/{id}`: one script's text, to read before acting on it.
 pub async fn moderate_read(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if let Some(answer) = refused(&state, &headers) {
+    if let Some(answer) = refused(&state, &headers).await {
         return answer;
     }
     if !valid_id(&id) {
@@ -417,7 +536,7 @@ pub struct Action {
 
 /// `POST /api/admin/scripts/{id}`: removed (kept, run for no one), restored, or deleted for good.
 pub async fn moderate(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(a): Json<Action>) -> Response {
-    if let Some(answer) = refused(&state, &headers) {
+    if let Some(answer) = refused(&state, &headers).await {
         return answer;
     }
     if !valid_id(&id) {
@@ -438,6 +557,7 @@ pub async fn moderate(State(state): State<AppState>, headers: HeaderMap, Path(id
         Ok(Some(0)) => ApiError::not_found("no such script").into_response(),
         Ok(Some(_)) => {
             tracing::info!(script = %id, action = %a.action, "moderated");
+            state.showcase.changed();
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(None) => ApiError::bad_request("remove, restore or delete").into_response(),
@@ -459,6 +579,21 @@ mod tests {
             deep += &format!("fn g{i}(x) {{\n  return {}g{}(x){}\n}}\n", "(".repeat(30), i - 1, " + 1)".repeat(30));
         }
         assert!(!checks(&(deep + "plot(g63(close), \"G\")")).await);
+    }
+
+    #[test]
+    fn what_a_script_shows_is_flagged_for_links_wallets_handles_and_bait() {
+        let kinds = |name: &str, about: &str, source: &str| flags(name, about, source).iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(kinds("RSI", "Where momentum turns.", "plot(rsi(close, 14), \"RSI\")").is_empty());
+        assert_eq!(kinds("RSI", "", "label.new(bar_index, high, \"join t.me/pumpgroup\")"), ["link"]);
+        assert_eq!(kinds("RSI", "", "// send to 0x742d35Cc6634C0532925a3b844Bc454e4438f44e\nplot(close, \"C\")"), ["wallet"]);
+        assert_eq!(kinds("RSI", "signals: @pumpking_vip", "plot(close, \"C\")"), ["handle"]);
+        assert_eq!(kinds("Free airdrop", "", "plot(close, \"Claim your airdrop\")"), ["bait"]);
+        assert_eq!(texts("a = \"x \\\" y\" // note\nb = 1"), ["x \" y", " note"]);
+        // Another market or two, as the aggregated ones read, is not a flag; past FLAG_MARKETS it is.
+        let reads = |n: usize| (0..n).map(|i| format!("v{i} = close(\"bybit-perp:C{i}USDT\")")).collect::<Vec<_>>().join("\n") + "\nplot(close, \"C\")";
+        assert!(kinds("A", "", &reads(2)).is_empty());
+        assert_eq!(kinds("A", "", &reads(FLAG_MARKETS + 1)), ["markets"]);
     }
 
     #[test]

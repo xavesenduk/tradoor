@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! RGBA colours and the CSS spellings a theme accepts.
 
 use tradoor_core::num::Within;
@@ -41,17 +44,20 @@ impl Color {
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         if let Some(hex) = s.strip_prefix('#') {
-            let v = |i: usize, len: usize| u8::from_str_radix(hex.get(i..i + len)?, 16).ok();
+            let mut v = 0;
+            for c in hex.chars() {
+                v = v << 4 | c.to_digit(16)?;
+            }
             return match hex.len() {
-                3 => Some(Self { r: v(0, 1)? * 17, g: v(1, 1)? * 17, b: v(2, 1)? * 17, a: 255 }),
-                6 => Some(Self { r: v(0, 2)?, g: v(2, 2)?, b: v(4, 2)?, a: 255 }),
-                8 => Some(Self { r: v(0, 2)?, g: v(2, 2)?, b: v(4, 2)?, a: v(6, 2)? }),
+                3 => Some(Self::hex((v >> 8) * 0x11_0000 + (v >> 4 & 15) * 0x1100 + (v & 15) * 0x11)),
+                6 => Some(Self::hex(v)),
+                8 => Some(Self::rgba(v)),
                 _ => None,
             };
         }
         let inner = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb("))?.strip_suffix(')')?;
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        let channel = |i: usize| parts.get(i)?.parse::<u8>().ok();
+        let channel = |i: usize| tradoor_core::format::whole::<u8>(parts.get(i)?);
         let alpha = match parts.get(3) {
             Some(a) => ((tradoor_core::format::parse_number(a)? as f32).within(0.0, 1.0) * 255.0).round() as u8,
             None => 255,
@@ -61,7 +67,9 @@ impl Color {
 
     /// What a 2D canvas takes as `fillStyle`.
     pub fn css(self) -> String {
-        format!("rgba({},{},{},{})", self.r, self.g, self.b, tradoor_core::format::fixed(f64::from(self.a) / 255.0, 3))
+        // Each kind of whole number has a printer of its own in the wasm: the one that is there anyway.
+        let [r, g, b] = [self.r, self.g, self.b].map(i64::from);
+        format!("rgba({r},{g},{b},{})", tradoor_core::format::fixed(f64::from(self.a) / 255.0, 3))
     }
 
     /// Dark or light text, whichever reads on this background.
@@ -88,6 +96,13 @@ impl Color {
         let luminance = 0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b);
         if luminance > 0.179 { Color::hex(0x0f0f0f) } else { Color::hex(0xf2f5f2) }
     }
+
+    /// This colour, or the background's dark or light text where the two are
+    /// too close in brightness to read: white candles' colour on a white chart.
+    pub fn readable_on(self, background: Color) -> Color {
+        let luminance = |c: Color| 0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b);
+        if (luminance(self) - luminance(background)).abs() < 45.0 { background.contrast_text().with_alpha(self.a) } else { self }
+    }
 }
 
 #[cfg(test)]
@@ -113,7 +128,18 @@ mod tests {
         assert_eq!(Color::parse("#a4c588cc"), Some(Color::hex(0xa4c588).with_alpha(0xcc)));
         assert_eq!(Color::parse("#fff"), Some(Color::hex(0xffffff)));
         assert_eq!(Color::parse("rgba(170, 253, 53, 0.2)"), Some(Color { r: 170, g: 253, b: 53, a: 51 }));
-        assert_eq!(Color::parse("red"), None);
+        assert_eq!(Color::parse("#1aF"), Some(Color::hex(0x11aaff)));
+        for wrong in ["red", "#", "#12", "#12345", "#12345g", "#+12345", "#123456789", "rgba(1, 2)", "rgb(256, 0, 0)"] {
+            assert_eq!(Color::parse(wrong), None, "{wrong}");
+        }
         assert_eq!(Color::hex(0xffffff).contrast_text(), Color::hex(0x0f0f0f));
+    }
+
+    #[test]
+    fn text_too_close_to_its_background_takes_the_contrast_colour() {
+        let white = Color::hex(0xffffff);
+        assert_eq!(Color::hex(0xf7f7f7).readable_on(white), Color::hex(0x0f0f0f));
+        assert_eq!(Color::hex(0x000000).readable_on(Color::hex(0x0b0b0d)), Color::hex(0xf2f5f2));
+        assert_eq!(Color::hex(0xf23645).readable_on(white), Color::hex(0xf23645), "a red reads on white");
     }
 }

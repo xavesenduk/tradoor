@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
+/**
+ * Alert rules weighed in the page, by a module of Rust of their own
+ * (crates/rules-wasm): the rules and the studies they read, loaded only for a
+ * reader with a rule alert or the alert form open, so no chart waits for them.
+ * The bars are the chart worker's (`marketBars`): closed ones, any market, any
+ * timeframe, from the history every chart reads.
+ *
+ * A rule may read the lines of a Frost Script too: the script is run over the same
+ * bars first (lib/script-check, loaded for such a rule alone) and its lines given
+ * to the module with them.
+ */
+import rulesUrl from '../wasm/rules/rules.wasm?url';
+import { call } from '../engine/client';
+import type { RuleScript } from './api';
+import { scriptIds } from './rule-text';
+import { loadWasm } from './wasm-load';
+
+interface Rules {
+  memory: WebAssembly.Memory;
+  rl_alloc(len: number): number;
+  rl_free(ptr: number, len: number): void;
+  rl_check(rule: number, ruleLen: number, bars: number, n: number, lines: number, len: number): number;
+  rl_fired(): number;
+  rl_text(which: number): number;
+  rl_text_len(which: number): number;
+}
+
+let module: Promise<Rules> | null = null;
+const loaded = (): Promise<Rules> =>
+  (module ??= loadWasm<Rules>(rulesUrl)
+    .catch((e) => {
+      module = null;
+      throw e;
+    }));
+
+/** A rule read: as it is keyed, and what a reader is told it is. */
+export interface RuleRead {
+  text: string;
+  title: string;
+}
+
+export interface RuleCheck extends RuleRead {
+  /** Open times of the bars it fired on, oldest first. */
+  fired: number[];
+  /** The newest closed bar's open time and close, null with no bars. */
+  closed: number | null;
+  close: number | null;
+  barMs: number;
+  /** Bars weighed. */
+  bars: number;
+  /** The oldest bar weighed. */
+  from: number | null;
+}
+
+type Columns = { time: Float64Array; open: Float64Array; high: Float64Array; low: Float64Array; close: Float64Array; volume: Float64Array; buy?: Float64Array };
+
+const text = (x: Rules, which: number): string => new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.rl_text(which), x.rl_text_len(which)));
+
+/** The rule over the bars, whole, with no wait inside: two checks never mix. Thrown: why the rule does not read. */
+function weigh(x: Rules, rule: string, bars: Columns, lines: Float64Array): RuleRead & { fired: number[] } {
+  const n = bars.time.length;
+  const ruleBytes = new TextEncoder().encode(rule);
+  const r = x.rl_alloc(ruleBytes.length);
+  new Uint8Array(x.memory.buffer, r, ruleBytes.length).set(ruleBytes);
+  const size = n * 7 * 8;
+  const b = x.rl_alloc(size);
+  const f = new Float64Array(x.memory.buffer, b, n * 7);
+  const cols = [bars.time, bars.open, bars.high, bars.low, bars.close, bars.volume];
+  cols.forEach((c, k) => f.set(c, k * n));
+  if (bars.buy) f.set(bars.buy, 6 * n);
+  else f.fill(-1, 6 * n);
+  // Room taken may move the memory: each is written as soon as it is had.
+  const l = x.rl_alloc(lines.byteLength);
+  new Float64Array(x.memory.buffer, l, lines.length).set(lines);
+  const count = x.rl_check(r, ruleBytes.length, b, n, l, lines.length);
+  x.rl_free(r, ruleBytes.length);
+  x.rl_free(b, size);
+  x.rl_free(l, lines.byteLength);
+  if (count < 0) throw new Error(text(x, 2));
+  return { text: text(x, 0), title: text(x, 1), fired: [...new Float64Array(x.memory.buffer, x.rl_fired(), count)] };
+}
+
+/** A rule over a market's last `bars` closed bars at a timeframe, with the scripts it reads lines of. */
+export async function checkRule(rule: string, scripts: readonly RuleScript[], market: string, timeframe: string, bars = 1000): Promise<RuleCheck> {
+  const [x, k] = await Promise.all([loaded(), call('marketBars', { market, timeframe, bars })]);
+  const lines = scriptIds(rule).length ? await import('./script-check').then((m) => m.runScripts(rule, scripts, k)) : new Float64Array();
+  const out = weigh(x, rule, k, lines);
+  const n = k.time.length;
+  return { ...out, closed: n ? k.time[n - 1]! : null, close: n ? k.close[n - 1]! : null, barMs: k.barMs, bars: n, from: n ? k.time[0]! : null };
+}

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Pivot detection. A pivot at `index` can only be KNOWN at `index + right`;
 //! reading one earlier is seeing the future.
 

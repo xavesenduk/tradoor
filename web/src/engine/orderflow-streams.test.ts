@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 /**
  * Each exchange's trades and book, as the frames actually arrive (taken from
  * the live sockets), read into prints and book changes.
  */
 import { assertEquals } from 'jsr:@std/assert@1';
-import { bookFromRest, depthUrl, loadMoreSockets, readFrame, readFrames, socketFor, subscribeFrames, wholeBook } from './orderflow-streams.ts';
+import { OrderFlowHub, bookFromRest, depthUrl, loadMoreSockets, readFrame, readFrames, socketFor, subscribeFrames, wholeBook } from './orderflow-streams.ts';
 
 await loadMoreSockets();
 
@@ -173,4 +176,63 @@ Deno.test('Bitstamp: the same time on both sides, though its timestamps differ, 
 Deno.test('whole books are the ones that say everything every time', () => {
   for (const venue of ['hyperliquid-perp', 'gate-spot', 'gate-perp', 'htx-spot', 'htx-perp', 'bitstamp-spot', 'bitstamp-perp'] as const) assertEquals(wholeBook(venue), true, venue);
   for (const venue of ['binance-perp', 'aster-perp', 'bitfinex-spot', 'deribit-perp', 'coinbase-spot', 'okx-perp'] as const) assertEquals(wholeBook(venue), false, venue);
+});
+
+// Frames as BingX sent them on 2026-11-18.
+Deno.test('bingx: trades in a list or one at a time, m a sale; the whole book each time', () => {
+  assertEquals(readFrame('bingx-perp', { code: 0, dataType: 'BTC-USDT@trade', data: [{ t: '763380908', q: '0.0008', p: '64053.8', T: 1795006913084, m: true, s: 'BTC-USDT' }] }), [['BTC-USDT@trade', { kind: 'print', time: 1795006913084, price: 64053.8, qty: 0.0008, buy: false }]]);
+  assertEquals(readFrame('bingx-spot', { code: 0, data: { E: 1795007347321, T: 1795007347307, e: 'trade', m: false, p: '64047.03', q: '0.109742', s: 'BTC-USDT', t: '248479918' }, dataType: 'BTC-USDT@trade', success: true })[0]![1], { kind: 'print', time: 1795007347307, price: 64047.03, qty: 0.109742, buy: true });
+  assertEquals(readFrame('bingx-perp', { code: 0, dataType: 'BTC-USDT@depth100@100ms', ts: 1795008071658, data: { bids: [['64053.8', '29.0515']], asks: [['64053.9', '1.2']] } }), [['BTC-USDT@depth100@100ms', { kind: 'book', reset: true, bids: [[64053.8, 29.0515]], asks: [[64053.9, 1.2]] }]]);
+  assertEquals(readFrame('bingx-perp', { id: 'x', code: 0, msg: '', dataType: '', data: null }), []);
+  assertEquals(subscribeFrames('bingx-spot', 'book', 'BTC-USDT').frames, [{ id: 'BTC-USDT@depth100', reqType: 'sub', dataType: 'BTC-USDT@depth100' }]);
+  assertEquals(subscribeFrames('bingx-perp', 'prints', 'BTC-USDT').frames, [{ id: 'BTC-USDT@trade', reqType: 'sub', dataType: 'BTC-USDT@trade' }]);
+  assertEquals(wholeBook('bingx-perp'), true);
+});
+
+// Frames as BloFin sent them on 2026-11-27.
+Deno.test('blofin: OKX-shaped trades and a book of changes, each naming the one before', () => {
+  assertEquals(readFrame('blofin-perp', { arg: { channel: 'trades', instId: 'BTC-USDT' }, data: [{ instId: 'BTC-USDT', tradeId: '51792032918', price: '60493.5', size: '7', side: 'buy', ts: '1795714410337' }] }), [['trades|BTC-USDT', { kind: 'print', time: 1795714410337, price: 60493.5, qty: 7, buy: true }]]);
+  assertEquals(readFrame('blofin-perp', { arg: { channel: 'books', instId: 'BTC-USDT' }, action: 'update', data: { asks: [['60460.4', '9924']], bids: [], ts: '1795714660533', prevSeqId: '51792073970', seqId: '51792073974' } }), [['books|BTC-USDT', { kind: 'book', reset: false, bids: [], asks: [[60460.4, 9924]], last: 51792073974, prev: 51792073970 }]]);
+  assertEquals(readFrame('blofin-perp', { event: 'subscribe', arg: { channel: 'books', instId: 'BTC-USDT' } }), []);
+  assertEquals(subscribeFrames('blofin-perp', 'book', 'BTC-USDT').frames, [{ op: 'subscribe', args: [{ channel: 'books', instId: 'BTC-USDT' }] }]);
+  assertEquals(wholeBook('blofin-perp'), false);
+});
+
+// Frames as Bitunix sent them on 2026-12-02.
+Deno.test('bitunix: trades at the frame time, the best fifteen whole', () => {
+  assertEquals(readFrame('bitunix-perp', { ch: 'trade', symbol: 'BTCUSDT', ts: 1796219858159, data: [{ t: '2026-12-02T13:57:37Z', p: '59855', v: '0.0073', s: 'sell' }] }), [['trade|BTCUSDT', { kind: 'print', time: 1796219858159, price: 59855, qty: 0.0073, buy: false }]]);
+  assertEquals(readFrame('bitunix-perp', { ch: 'depth_book15', symbol: 'BTCUSDT', ts: 1796219889790, data: { b: [['59851.7', '3.6475']], a: [['59851.8', '1.2']] } }), [['depth_book15|BTCUSDT', { kind: 'book', reset: true, bids: [[59851.7, 3.6475]], asks: [[59851.8, 1.2]] }]]);
+  assertEquals(readFrame('bitunix-perp', { op: 'ping', ts: 1796220063015, pong: 1796220063, ping: 1 }), []);
+  assertEquals(subscribeFrames('bitunix-perp', 'book', 'BTCUSDT').frames, [{ op: 'subscribe', args: [{ symbol: 'BTCUSDT', ch: 'depth_book15' }] }]);
+  assertEquals(wholeBook('bitunix-perp'), true);
+});
+
+Deno.test('a book an exchange does not stream is not asked for: its trades are on the same socket', () => {
+  const sent: string[] = [];
+  const Real = globalThis.WebSocket;
+  let ws: { onopen?: () => void } = {};
+  globalThis.WebSocket = class {
+    readyState = 1;
+    onopen?: () => void;
+    constructor() {
+      // deno-lint-ignore no-this-alias
+      ws = this;
+    }
+    send(text: string) {
+      sent.push(text);
+    }
+    close() {}
+  } as unknown as typeof WebSocket;
+  try {
+    const hub = new OrderFlowHub();
+    const states: string[] = [];
+    const listener = (kind: string) => ({ message: () => {}, state: (s: string) => void states.push(`${kind} ${s}`) });
+    const offs = [hub.subscribe('nado-perp', 'prints', '2', listener('prints')), hub.subscribe('nado-perp', 'book', '2', listener('book'))];
+    assertEquals(states.includes('book stalled'), true);
+    ws.onopen?.();
+    assertEquals(sent.some((t) => t.includes('"type":"trade"')), true, 'the trades are asked for');
+    offs.forEach((off) => off());
+  } finally {
+    globalThis.WebSocket = Real;
+  }
 });

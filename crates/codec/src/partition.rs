@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! The partition file.
 //!
 //! ```text
@@ -19,7 +22,7 @@
 use tradoor_core::time::{civil, utc};
 use tradoor_core::{Candle, Interval};
 
-use crate::decimal::{parse_decimal, rescale, to_f64};
+use crate::decimal::{parse_decimal, parse_wide, rescale, to_f64};
 use crate::varint::{put_i, put_u, Reader};
 
 pub const MAGIC: &[u8; 4] = b"TDC1";
@@ -43,7 +46,7 @@ impl std::fmt::Display for CodecError {
             Self::BadMagic => write!(f, "not a tradoor partition (bad magic)"),
             Self::Truncated => write!(f, "partition is truncated"),
             Self::TrailingBytes => write!(f, "partition has trailing bytes"),
-            Self::UnknownInterval(c) => write!(f, "unknown interval code {c}"),
+            Self::UnknownInterval(c) => write!(f, "unknown interval code {}", i64::from(*c)),
             Self::BadNumber(s) => write!(f, "not a decimal number: {s}"),
             Self::NotAscending(t) => write!(f, "open times are not ascending at {t}"),
             Self::Misaligned(t) => write!(f, "open time {t} is not on an interval boundary"),
@@ -95,6 +98,28 @@ fn interval_from(code: u8) -> Result<Interval, CodecError> {
     Interval::ALL.get(usize::from(code)).copied().ok_or(CodecError::UnknownInterval(code))
 }
 
+/// A volume of `from` decimals at `to` of them, rounded where that is fewer;
+/// `None` past the 63 bits it is read back in.
+fn volume_at(v: u128, from: u8, to: u8) -> Option<u64> {
+    let by = 10u128.checked_pow(u32::from(from.abs_diff(to)))?;
+    let v = if to >= from { v.checked_mul(by)? } else { (v + by / 2) / by };
+    i64::try_from(v).ok().map(|v| v as u64)
+}
+
+/// The finest scale all of `volumes`, each with its own, fit in together: the
+/// deepest of theirs, but for the last decimals of a volume too large for it.
+fn finest(volumes: impl Iterator<Item = (u128, u8)>) -> u8 {
+    let mut largest = Vec::<(u8, u128)>::new();
+    for (v, scale) in volumes {
+        match largest.iter_mut().find(|(s, _)| *s == scale) {
+            Some((_, most)) => *most = v.max(*most),
+            None => largest.push((scale, v)),
+        }
+    }
+    let deepest = largest.iter().map(|&(s, _)| s).max().unwrap_or(0);
+    (0..=deepest).rev().find(|&to| largest.iter().all(|&(from, v)| volume_at(v, from, to).is_some())).unwrap_or(0)
+}
+
 fn month_index(ts: i64) -> i64 {
     let c = civil(ts);
     c.year * 12 + i64::from(c.month0)
@@ -127,45 +152,54 @@ impl TickCandles {
         self.open_time.is_empty()
     }
 
-    /// Parse klines exactly. Scales are the finest precision any row carries;
-    /// an optional column is kept only when every row has it.
+    /// Without quote volume and trade count, which no chart reads (a quote
+    /// volume is taken as volume × close where it is missing): a stored minute
+    /// file is about half the bytes without them.
+    pub fn lean(&self) -> Self {
+        Self { quote_scale: 0, quote_volume: None, trades: None, ..self.clone() }
+    }
+
+    /// Parse klines exactly. Scales are the finest precision any row carries,
+    /// but for the last decimals of volumes too large to be kept with them (see
+    /// `finest`); an optional column is kept only when every row has it.
     pub fn from_raw(interval: Interval, rows: &[RawCandle<'_>]) -> Result<Self, CodecError> {
         let dec = |s: &str| parse_decimal(s).ok_or_else(|| CodecError::BadNumber(s.to_string()));
+        let amount = |s: &str| parse_wide(s).and_then(|(v, scale)| Some((u128::try_from(v).ok()?, scale))).ok_or_else(|| CodecError::BadNumber(s.to_string()));
         let mut parsed = Vec::with_capacity(rows.len());
-        let (mut ps, mut vs, mut qs) = (0u8, 0u8, 0u8);
+        let mut ps = 0u8;
         let (mut has_quote, mut has_taker, mut has_trades) = (!rows.is_empty(), !rows.is_empty(), !rows.is_empty());
         for r in rows {
             let prices = [dec(r.open)?, dec(r.high)?, dec(r.low)?, dec(r.close)?];
-            let volume = dec(r.volume)?;
-            let quote = r.quote_volume.map(dec).transpose()?;
-            let taker = r.taker_buy_volume.map(dec).transpose()?;
+            let volume = amount(r.volume)?;
+            let quote = r.quote_volume.map(amount).transpose()?;
+            let taker = r.taker_buy_volume.map(amount).transpose()?;
             ps = prices.iter().map(|p| p.1).fold(ps, u8::max);
-            vs = vs.max(volume.1).max(taker.map_or(0, |t| t.1));
-            qs = qs.max(quote.map_or(0, |q| q.1));
             has_quote &= quote.is_some();
             has_taker &= taker.is_some();
             has_trades &= r.trades.is_some();
             parsed.push((r.open_time, prices, volume, quote, taker, r.trades));
         }
 
+        let vs = finest(parsed.iter().flat_map(|p| [Some(p.2), p.4]).flatten());
+        let qs = finest(parsed.iter().filter_map(|p| p.3));
         let mut out = Self { price_scale: ps, volume_scale: vs, quote_scale: qs, ..Self::empty(interval) };
         let (mut quote_col, mut taker_col, mut trades_col) = (Vec::new(), Vec::new(), Vec::new());
         let scaled = |(m, s): (i64, u8), to: u8, raw: &str| rescale(m, s, to).ok_or_else(|| CodecError::BadNumber(raw.to_string()));
-        let unsigned = |v: i64, raw: &str| u64::try_from(v).map_err(|_| CodecError::BadNumber(raw.to_string()));
+        let kept = |(v, s): (u128, u8), to: u8, raw: &str| volume_at(v, s, to).ok_or_else(|| CodecError::BadNumber(raw.to_string()));
         for (r, (t, prices, volume, quote, taker, trades)) in rows.iter().zip(parsed) {
             out.open_time.push(t);
             out.open.push(scaled(prices[0], ps, r.open)?);
             out.high.push(scaled(prices[1], ps, r.high)?);
             out.low.push(scaled(prices[2], ps, r.low)?);
             out.close.push(scaled(prices[3], ps, r.close)?);
-            out.volume.push(unsigned(scaled(volume, vs, r.volume)?, r.volume)?);
+            out.volume.push(kept(volume, vs, r.volume)?);
             if has_quote {
                 let raw = r.quote_volume.unwrap_or_default();
-                quote_col.push(unsigned(scaled(quote.expect("column present"), qs, raw)?, raw)?);
+                quote_col.push(kept(quote.expect("column present"), qs, raw)?);
             }
             if has_taker {
                 let raw = r.taker_buy_volume.unwrap_or_default();
-                taker_col.push(unsigned(scaled(taker.expect("column present"), vs, raw)?, raw)?);
+                taker_col.push(kept(taker.expect("column present"), vs, raw)?);
             }
             if has_trades {
                 trades_col.push(trades.expect("column present"));
@@ -311,7 +345,7 @@ impl TickCandles {
     fn rescaled(&self, price_scale: u8, volume_scale: u8, quote_scale: u8) -> Result<Self, CodecError> {
         let bad = || CodecError::BadNumber("value overflows when rescaled".to_string());
         let p = |v: &[i64]| v.iter().map(|&x| rescale(x, self.price_scale, price_scale).ok_or_else(bad)).collect::<Result<Vec<_>, _>>();
-        let u = |v: &[u64], from: u8, to: u8| v.iter().map(|&x| rescale(x as i64, from, to).map(|y| y as u64).ok_or_else(bad)).collect::<Result<Vec<_>, _>>();
+        let u = |v: &[u64], from: u8, to: u8| v.iter().map(|&x| volume_at(x.into(), from, to).ok_or_else(bad)).collect::<Result<Vec<_>, _>>();
         Ok(Self {
             interval: self.interval,
             price_scale,
@@ -329,6 +363,12 @@ impl TickCandles {
         })
     }
 
+    /// The largest volume held (taker volume shares its scale), and the largest quote volume.
+    fn largest(&self) -> (u64, u64) {
+        let max = |v: Option<&Vec<u64>>| v.and_then(|v| v.iter().max()).copied().unwrap_or(0);
+        (max(Some(&self.volume)).max(max(self.taker_buy_volume.as_ref())), max(self.quote_volume.as_ref()))
+    }
+
     /// Combine partitions of one interval into one, ordered by time. Where two
     /// carry the same bar the LATER part wins — a fresh fetch replaces a stale one.
     pub fn merge(parts: &[TickCandles]) -> Result<Option<Self>, CodecError> {
@@ -337,8 +377,8 @@ impl TickCandles {
             return Err(CodecError::MixedIntervals);
         }
         let ps = parts.iter().map(|p| p.price_scale).max().unwrap_or(0);
-        let vs = parts.iter().map(|p| p.volume_scale).max().unwrap_or(0);
-        let qs = parts.iter().map(|p| p.quote_scale).max().unwrap_or(0);
+        let vs = finest(parts.iter().map(|p| (p.largest().0.into(), p.volume_scale)));
+        let qs = finest(parts.iter().map(|p| (p.largest().1.into(), p.quote_scale)));
         let scaled: Vec<Self> = parts.iter().map(|p| p.rescaled(ps, vs, qs)).collect::<Result<_, _>>()?;
 
         let mut rows: Vec<(i64, usize, usize)> = scaled.iter().enumerate().flat_map(|(p, part)| part.open_time.iter().enumerate().map(move |(i, &t)| (t, p, i))).collect();
@@ -405,21 +445,23 @@ impl TickCandles {
     /// close, summed volumes. Every bucket that has any bar is returned; whether
     /// a bucket is complete is the caller's question.
     pub fn aggregate(&self, to: Interval) -> Self {
-        let mut out = Self { interval: to, price_scale: self.price_scale, volume_scale: self.volume_scale, quote_scale: self.quote_scale, ..Self::empty(to) };
-        let (mut quote, mut taker, mut trades) = (Vec::new(), Vec::new(), Vec::new());
+        let mut out = Self { interval: to, price_scale: self.price_scale, ..Self::empty(to) };
+        // Summed wider than they are kept: one minute of float noise (OKX's
+        // 13 decimals) sets the whole month's scale, and an hour of it is past 64 bits.
+        let (mut volume, mut quote, mut taker, mut trades) = (Vec::<u128>::new(), Vec::<u128>::new(), Vec::<u128>::new(), Vec::new());
         for i in 0..self.len() {
             let bucket = to.align(self.open_time[i]);
             if out.open_time.last() == Some(&bucket) {
-                let k = out.len() - 1;
+                let k = out.open_time.len() - 1;
                 out.high[k] = out.high[k].max(self.high[i]);
                 out.low[k] = out.low[k].min(self.low[i]);
                 out.close[k] = self.close[i];
-                out.volume[k] += self.volume[i];
+                volume[k] += u128::from(self.volume[i]);
                 if let Some(q) = &self.quote_volume {
-                    quote[k] += q[i];
+                    quote[k] += u128::from(q[i]);
                 }
                 if let Some(v) = &self.taker_buy_volume {
-                    taker[k] += v[i];
+                    taker[k] += u128::from(v[i]);
                 }
                 if let Some(v) = &self.trades {
                     trades[k] += v[i];
@@ -430,20 +472,24 @@ impl TickCandles {
                 out.high.push(self.high[i]);
                 out.low.push(self.low[i]);
                 out.close.push(self.close[i]);
-                out.volume.push(self.volume[i]);
+                volume.push(self.volume[i].into());
                 if let Some(q) = &self.quote_volume {
-                    quote.push(q[i]);
+                    quote.push(q[i].into());
                 }
                 if let Some(v) = &self.taker_buy_volume {
-                    taker.push(v[i]);
+                    taker.push(v[i].into());
                 }
                 if let Some(v) = &self.trades {
                     trades.push(v[i]);
                 }
             }
         }
-        out.quote_volume = self.quote_volume.is_some().then_some(quote);
-        out.taker_buy_volume = self.taker_buy_volume.is_some().then_some(taker);
+        out.volume_scale = finest(volume.iter().chain(&taker).map(|&v| (v, self.volume_scale)));
+        out.quote_scale = finest(quote.iter().map(|&v| (v, self.quote_scale)));
+        let ticks = |v: Vec<u128>, from: u8, to: u8| v.into_iter().map(|x| volume_at(x, from, to).unwrap_or(i64::MAX as u64)).collect::<Vec<u64>>();
+        out.volume = ticks(volume, self.volume_scale, out.volume_scale);
+        out.quote_volume = self.quote_volume.is_some().then(|| ticks(quote, self.quote_scale, out.quote_scale));
+        out.taker_buy_volume = self.taker_buy_volume.is_some().then(|| ticks(taker, self.volume_scale, out.volume_scale));
         out.trades = self.trades.is_some().then_some(trades);
         out
     }
@@ -535,6 +581,53 @@ mod tests {
         assert_eq!(m.to_candles()[1].close, 2.125);
         // Volume shares its scale with taker volume ("0.25"), so 1 is stored as 100.
         assert_eq!(m.to_candles().iter().map(|c| c.volume).collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
+    }
+
+    /// okx-perp:ETHUSDT's October 2022: one minute of 44,640 sent as
+    /// `422.2000000000002` keeps the month at 13 decimals, and its hours and
+    /// days, then the year's, no longer fit 64 bits there.
+    #[test]
+    fn one_minute_of_float_noise_does_not_stop_a_roll_up() {
+        let t0 = parse_iso("2022-10-09").unwrap();
+        let volume = |i: i64| if i == 149 { "422.2000000000002" } else { "322791.8" };
+        let bar = |t: i64, v: &'static str| RawCandle { quote_volume: None, taker_buy_volume: None, trades: None, ..raw(t, "1300", "1310", "1290", "1305", v) };
+        let rows: Vec<RawCandle> = (0..1440).map(|i| bar(t0 + i * MINUTE, volume(i))).collect();
+        let october = TickCandles::from_raw(Interval::M1, &rows).unwrap();
+        assert_eq!(october.volume_scale, 13);
+
+        let hours = october.aggregate(Interval::H1);
+        assert_eq!(hours.to_candles()[0].volume, 322_791.8 * 60.0);
+        assert!((hours.to_candles()[2].volume - (322_791.8 * 59.0 + 422.2)).abs() < 1e-6);
+        let days = october.aggregate(Interval::D1);
+        assert!((days.to_candles()[0].volume - (322_791.8 * 1439.0 + 422.2)).abs() < 1e-4);
+
+        // Beside a clean month of larger volumes, as a year's file has them.
+        let november = TickCandles::from_raw(Interval::D1, &[bar(t0 + 30 * 86_400_000, "9876543210.5")]).unwrap();
+        let year = TickCandles::merge(&[days, november]).unwrap().unwrap();
+        assert_eq!(year.to_candles()[1].volume, 9_876_543_210.5);
+        assert!((year.to_candles()[0].volume - (322_791.8 * 1439.0 + 422.2)).abs() < 1e-4);
+        assert_eq!(TickCandles::decode(&year.encode().unwrap()).unwrap(), year);
+    }
+
+    /// Bitget spot sends its turnover with twelve decimals, which a busy minute
+    /// of BTC has no room for: June to October 2025 were refused for it, as all
+    /// of Bybit's BTC and ETH perpetuals were for days like the second here.
+    #[test]
+    fn a_turnover_too_long_to_keep_gives_up_its_last_decimals() {
+        let t0 = parse_iso("2025-06-29").unwrap();
+        let bar = |t: i64, v: &'static str, q: &'static str| RawCandle { quote_volume: Some(q), taker_buy_volume: None, trades: None, ..raw(t, "108664", "108764.94", "108599", "108599.01", v) };
+        let minutes = TickCandles::from_raw(Interval::M1, &[bar(t0, "0.6830043456", "74221.260822983674"), bar(t0 + MINUTE, "152.75", "16613317.160248926947")]).unwrap();
+        // Coins keep every decimal; the turnover the eleven that fit.
+        assert_eq!((minutes.volume_scale, minutes.volume[0]), (10, 6_830_043_456));
+        assert_eq!((minutes.quote_scale, minutes.quote_volume.clone()), (11, Some(vec![7_422_126_082_298_367, 1_661_331_716_024_892_695])));
+
+        let days = TickCandles::from_raw(Interval::D1, &[bar(t0, "1", "1032719054.2020000219"), bar(t0 + 24 * HOUR, "6862276723495.58496094", "1.5")]).unwrap();
+        assert_eq!(days.to_candles()[0].quote_volume, Some(1_032_719_054.202));
+        assert_eq!(days.to_candles()[1].volume, 6_862_276_723_495.585);
+
+        // Past 64 bits with no decimals left to give is still no number.
+        assert!(matches!(TickCandles::from_raw(Interval::M1, &[bar(t0, "1", "99999999999999999999")]), Err(CodecError::BadNumber(_))));
+        assert!(matches!(TickCandles::from_raw(Interval::M1, &[bar(t0, "-1", "1")]), Err(CodecError::BadNumber(_))));
     }
 
     #[test]

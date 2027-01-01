@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Three drives: three pushes to one rising line, each a little past the last,
 //! a real pullback between them — and then Stochastic RSI turning down out of
 //! overbought, with RSI already cooled. The bullish pattern is the same thing upside down: three lower

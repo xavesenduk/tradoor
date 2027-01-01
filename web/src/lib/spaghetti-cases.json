@@ -1,0 +1,53 @@
+{
+  "about": "What the page's rules for compare(…) lines give (web/src/lib/spaghetti.ts), on a dark theme with no watchlist and no coins of the reader's own. The page's tests and the server's (bins/server/src/spaghetti.rs) are both held to it.",
+  "top": ["BTCUSDT","ETHUSDT","1000PEPEUSDT","SOLUSDT","1000000MOGUSDT","1INCHUSDT","HYPEUSDT"],
+  "lines": [
+    {"chart":"binance-perp:BTCUSDT","rows":[["Top 100",null,1,0,14,0],["my list",null,1,0,14,0],["chart",null,2,0,14,1],["BTC",16750592,2,0,14,1]],"names":14,"count":7,"first":[["binance-perp:BTCUSDT",16750592,2,0,1],["binance-perp:ETHUSDT",9083888,1,0,0],["binance-perp:1000PEPEUSDT",15167365,1,0,0],["binance-perp:SOLUSDT",13987720,1,0,0],["binance-perp:1000000MOGUSDT",12577624,1,0,0],["binance-perp:1INCHUSDT",14710432,1,0,0],["binance-perp:HYPEUSDT",15591272,1,0,0]],"last":["binance-perp:HYPEUSDT",15591272,1,0,0]},
+    {"chart":"okx-perp:SOLUSDT","rows":[["TOP2",null,1.5,1,4,0],["watchlist",null,1,0,3,0],["chart",65407,0.5,3,0,0]],"names":4,"count":3,"first":[["binance-perp:BTCUSDT",16225050,1.5,1,0],["binance-perp:ETHUSDT",9083888,1.5,1,0],["okx-perp:SOLUSDT",65407,0.5,3,0]],"last":["okx-perp:SOLUSDT",65407,0.5,3,0]},
+    {"chart":"binance-perp:BTCUSDT","rows":[["sol, pepe  MOG,okx-perp:SOLUSDT\tBTCUSDC",null,0.5,2,5,0],["sol",2712319,3,0,1,1],["1inch NOTLISTED btc btcusdt",null,1,0,0,0]],"names":5,"count":8,"first":[["binance-perp:SOLUSDT",2712319,3,0,1],["binance-perp:1000PEPEUSDT",15167365,0.5,2,0],["binance-perp:1000000MOGUSDT",12577624,0.5,2,0],["okx-perp:SOLUSDT",13987720,0.5,2,0],["binance-perp:BTCUSDC",16225050,0.5,2,0],["binance-perp:1INCHUSDT",14710432,1,0,0],["binance-perp:NOTLISTEDUSDT",9952650,1,0,0],["binance-perp:BTCUSDT",16225050,1,0,0]],"last":["binance-perp:BTCUSDT",16225050,1,0,0]},
+    {"chart":"bad market","rows":[["chart",null,1,0,2,1],["<b>, a:b:c, usdt, USDTUSDT",null,1,0,2,0],["top 1000",null,1,0,2,0],["",null,1,0,2,0]],"names":2,"count":3,"first":[["binance-perp:USDTUSDT",5460449,1,0,0],["binance-perp:TOPUSDT",4756714,1,0,0],["binance-perp:1000USDT",5460449,1,0,0]],"last":["binance-perp:1000USDT",5460449,1,0,0]},
+    {"chart":"binance-perp:C3USDT","many":170,"rows":[["top 200",null,1,0,10,0],["C169 C5",1118481,1,0,20,1]],"names":20,"count":150,"first":[["binance-perp:C169USDT",1118481,2,0,1],["binance-perp:C5USDT",1118481,2,0,1],["binance-perp:C0USDT",14966972,1,0,0],["binance-perp:C1USDT",6349957,1,0,0],["binance-perp:C2USDT",14966968,1,0,0],["binance-perp:C3USDT",6349962,1,0,0],["binance-perp:C4USDT",14966981,1,0,0],["binance-perp:C6USDT",14966977,1,0,0],["binance-perp:C7USDT",6349953,1,0,0],["binance-perp:C8USDT",14966990,1,0,0],["binance-perp:C9USDT",6349940,1,0,0],["binance-perp:C10USDT",8317344,1,0,0]],"last":["binance-perp:C148USDT",7333351,1,0,0]}
+  ],
+  "markets": [
+    ["binance-perp:1000PEPEUSDT","PEPE","USDT",15167365],
+    ["binance-perp:1INCHUSDT","1INCH","USDT",14710432],
+    ["binance-perp:BTCUSDC","BTC","USDC",16225050],
+    ["hyperliquid-perp:HYPEUSD","HYPE","USDC",15591272],
+    ["binance-perp:1000000MOGUSDT","MOG","USDT",12577624],
+    ["okx-perp:SOL-USDT-SWAP","SOL","USDT",13987720],
+    ["kraken-spot:ETHEUR","ETHEUR","EUR",12249944],
+    ["upbit-spot:XRPKRW","XRPKRW","KRW",5857241],
+    ["binance-perp:USDCUSDT","USDC","USDT",12312913],
+    ["binance-perp:USDT","USDT","",5460449],
+    ["gate-perp:1000X","X","",6410681],
+    ["cryptocom-spot:BTCUSD","BTC","USD",16225050],
+    ["binance-perp:100000USDT","USDT","USDT",5460449],
+    ["x-perp:AB_USD","AB","USD",14509970]
+  ],
+  "alike": [
+    ["binance-perp:BTCUSDT","BTC USDT"],
+    ["binance-perp:BTCUSDC","BTC USDC"],
+    ["bybit-perp:ETHUSDT","ETH Bybit Perp"],
+    ["binance-spot:ETHUSDT","ETH Binance"],
+    ["okx-perp:ETHUSDC","ETH USDC"],
+    ["woofi-perp:SOLUSDC","SOL WOOFi Pro Perp"],
+    ["cryptocom-perp:SOLUSDC","SOL Crypto.com Perp"],
+    ["binance-perp:XRPUSDT","XRP"],
+    ["nowhere-perp:DOGEUSDT","DOGE "],
+    ["binance-perp:DOGEUSDT","DOGE Binance Perp"]
+  ],
+  "now": 1798463220000,
+  "bars": [
+    ["1m",["1m",1,0,29974387,29973600,29973600,29934720]],
+    ["3m",["1m",3,0,9991462,9991200,9991200,9978240]],
+    ["45m",["15m",3,0,666097,666080,666080,665216]],
+    ["2h",["1h",2,0,249786,249780,249780,249456]],
+    ["12h",["4h",3,0,41631,41630,41630,41576]],
+    ["1d",["1d",1,0,20815,20815,20815,20788]],
+    ["3d",["1d",3,0,6938,6938,6938,6929]],
+    ["1w",["1d",7,4,2973,2973,2973,2969]],
+    ["2w",["1d",14,4,1486,1486,1486,1484]],
+    ["1M",null],
+    ["30s",null]
+  ]
+}

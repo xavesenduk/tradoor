@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Price alerts: the list and log from the server, the actions on them, and the
  * watcher that fires them.
@@ -8,40 +11,54 @@
  * so two tabs never fire one alert twice. The server watches too, for the alerts
  * nobody has open, and refuses a second trigger of one that already stopped —
  * which is why every tab reads the list again now and then, watching or not.
+ *
+ * Rule alerts (a rule over a chart's indicators) are weighed at each bar's
+ * close by lib/rule-watch, loaded in the watching tab once one is active.
  */
 import { createEffect, createRoot, createSignal } from 'solid-js';
 import { createStore, produce } from 'solid-js/store';
-import { api, catalog, errorText, type Alert, type AlertCondition, type AlertLog, type AlertStyle, type Catalog } from './api';
-import { alertTitle, fires, rose } from './alert-rules';
+import { api, catalog, errorText, type Alert, type AlertCondition, type AlertKind, type AlertLog, type AlertRule, type AlertScript, type AlertStyle, type Catalog, type RuleScript } from './api';
+import { alertTitle, EVERY_TIME_GAP_MS, fires, onClose, rearms, rose } from './alert-rules';
 import { watchDay } from './day-feed';
 import { formatPrice, priceDecimals } from './format';
-import { readJson, writePref } from './prefs';
+import { readJson, readPref, writePref } from './prefs';
 import { toast } from './toasts';
 import { activate, addPanel, newPanel, tabsOf } from '../workspace/model';
-import { doc, setPanelMarket, targetChart, update } from '../workspace/store';
+import { doc, setPanelMarket, targetChart, update, setDockOpen } from '../workspace/store';
 
 interface State {
   alerts: Alert[];
   log: AlertLog[];
   loaded: boolean;
   error: string | null;
+  /** Signed in with Telegram or Discord: only an account makes alerts. */
+  account: boolean;
 }
 
-const [state, setState] = createStore<State>({ alerts: [], log: [], loaded: false, error: null });
+const [state, setState] = createStore<State>({ alerts: [], log: [], loaded: false, error: null, account: true });
 export const alertState = state;
+
+/** The markets the page weighs an alert on: a watchlist's that are left to it, or the alert's own. */
+export function pageMarkets(a: Alert): string[] {
+  if (!a.markets) return [a.market];
+  const served = new Set(a.servedMarkets ?? []);
+  return a.markets.filter((m) => !served.has(m) && (a.repeat || a.firedBars?.[m] === undefined));
+}
+
+/** An active alert that stops when the last tradoor tab closes: the server weighs none or only part of it. */
+export function leftToPage(a: Alert): boolean {
+  if (!a.active || !onClose(a.condition) || !(a.rule || a.script) || !a.timeframe) return false;
+  return a.markets ? pageMarkets(a).length > 0 : !a.served;
+}
+
+/** How many alerts this tab has to stay open for: the top bar and the tab's title say so. */
+export const pageOnlyAlerts = (): number => state.alerts.filter(leftToPage).length;
 
 /** How often a tab reads the list again, for what fired elsewhere. */
 const REFRESH_MS = 30_000;
 
-const SEEN_KEY = 'tradoor:alerts-seen';
-const readSeen = (): number => {
-  try {
-    return Number(localStorage.getItem(SEEN_KEY)) || 0;
-  } catch {
-    return 0;
-  }
-};
-const [seen, setSeen] = createSignal(readSeen());
+const SEEN_KEY = 'alerts-seen';
+const [seen, setSeen] = createSignal(Number(readPref(SEEN_KEY)) || 0);
 
 /** Log lines not looked at yet, for the badge. */
 export const unread = (): number => state.log.filter((l) => l.time > seen()).length;
@@ -49,17 +66,13 @@ export const unread = (): number => state.log.filter((l) => l.time > seen()).len
 export function markLogSeen(): void {
   const newest = state.log.reduce((t, l) => Math.max(t, l.time), seen());
   setSeen(newest);
-  try {
-    localStorage.setItem(SEEN_KEY, String(newest));
-  } catch {
-    // A private window keeps it for the session only.
-  }
+  writePref(SEEN_KEY, String(newest));
 }
 
 const [products, setProducts] = createSignal<Catalog | null>(null);
 /** Decimals a market's price is written with: the exchange's tick, else the price's own. */
 export const digitsFor = (market: string, price: number): number => products()?.byMarket.get(market)?.priceDecimals ?? priceDecimals(price);
-export const titleOf = (a: { market: string; condition: AlertCondition; price: number }): string => alertTitle(a, digitsFor(a.market, a.price));
+export const titleOf = (a: { market: string; condition: AlertKind; price: number; markets?: string[] | null } & AlertRule): string => alertTitle(a, digitsFor(a.market, a.price));
 
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('tradoor-alerts') : null;
 /** Tells the other tabs the list changed. */
@@ -67,14 +80,14 @@ const changed = () => channel?.postMessage('changed');
 
 export async function loadAlerts(): Promise<void> {
   try {
-    const { alerts, log } = await api.alerts();
-    setState({ alerts, log, loaded: true, error: null });
+    const { alerts, log, account } = await api.alerts();
+    setState({ alerts, log, loaded: true, error: null, account: account !== false });
   } catch (e) {
     setState({ loaded: true, error: errorText(e) });
   }
 }
 
-function upsert(alert: Alert): void {
+export function upsert(alert: Alert): void {
   setState(
     produce((s) => {
       const i = s.alerts.findIndex((a) => a.id === alert.id);
@@ -96,16 +109,42 @@ function lastStyle(): AlertStyle | undefined {
   return s && typeof s === 'object' && !Array.isArray(s) ? (s as AlertStyle) : undefined;
 }
 
-export async function createAlert(market: string, condition: AlertCondition, price: number, message: string | null = null, atPrice?: number): Promise<Alert> {
+export async function createAlert(market: string, condition: AlertCondition, price: number, message: string | null = null, atPrice?: number, repeat = false): Promise<Alert> {
   askNotifications();
-  const { alert } = await api.createAlert({ market, condition, price, message, atPrice, style: lastStyle() });
+  const { alert } = await api.createAlert({ market, condition, price, message, atPrice, style: lastStyle(), repeat });
   ensurePanel();
   upsert(alert);
   changed();
   return alert;
 }
 
-export async function editAlert(id: number, patch: { price?: number; condition?: AlertCondition; message?: string | null; atPrice?: number }): Promise<void> {
+/** An alert on a rule over a chart's indicators, weighed on `timeframe`'s closed bars; on each of `markets` when given. `scripts`: those it reads lines of. */
+export async function createRuleAlert(market: string, rule: string, scripts: RuleScript[], timeframe: string, repeat: boolean, message: string | null = null, markets: string[] | null = null): Promise<Alert> {
+  askNotifications();
+  const { alert } = await api.createAlert({ market, rule, scripts, timeframe, repeat, message, markets });
+  ensurePanel();
+  upsert(alert);
+  changed();
+  return alert;
+}
+
+/** An alert on a script's alert(…) calls, weighed on `timeframe`'s closed bars; on each of `markets` when given. */
+export async function createScriptAlert(market: string, script: AlertScript, timeframe: string, repeat: boolean, message: string | null = null, markets: string[] | null = null): Promise<Alert> {
+  askNotifications();
+  const { alert } = await api.createAlert({ market, script, timeframe, repeat, message, markets });
+  ensurePanel();
+  upsert(alert);
+  changed();
+  return alert;
+}
+
+export async function editRuleAlert(id: number, patch: { rule?: string; scripts?: RuleScript[]; script?: AlertScript; timeframe?: string; repeat?: boolean; message?: string | null; markets?: string[] }): Promise<void> {
+  const { alert } = await api.updateAlert(id, patch);
+  upsert(alert);
+  changed();
+}
+
+export async function editAlert(id: number, patch: { price?: number; condition?: AlertCondition; message?: string | null; atPrice?: number; repeat?: boolean }): Promise<void> {
   const { alert } = await api.updateAlert(id, patch);
   upsert(alert);
   changed();
@@ -121,12 +160,6 @@ export async function styleAlert(id: number, style: AlertStyle): Promise<void> {
 
 export async function restartAlert(id: number): Promise<void> {
   const { alert } = await api.updateAlert(id, { active: true });
-  upsert(alert);
-  changed();
-}
-
-export async function stopAlert(id: number): Promise<void> {
-  const { alert } = await api.updateAlert(id, { active: false });
   upsert(alert);
   changed();
 }
@@ -179,6 +212,7 @@ export function showAlertsPanel(): void {
     const panel = Object.values(d.panels).find((p) => p.type === 'alerts');
     const tabs = panel && tabsOf(d.root, panel.id);
     if (panel && tabs) activate(d, tabs.id, panel.id);
+    if (tabs?.dock) setDockOpen(tabs.id);
   });
 }
 
@@ -198,48 +232,14 @@ function askNotifications(): void {
   void Notification.requestPermission().catch(() => {});
 }
 
-let audio: AudioContext | null = null;
-/** Two short tones, as TradingView's default alert sound. */
-function chime(): void {
-  try {
-    audio ??= new AudioContext();
-    const ctx = audio;
-    for (const [at, freq] of [[0, 880], [0.18, 1175]] as const) {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0.0001, ctx.currentTime + at);
-      gain.gain.exponentialRampToValueAtTime(0.15, ctx.currentTime + at + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + at + 0.16);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(ctx.currentTime + at);
-      osc.stop(ctx.currentTime + at + 0.17);
-    }
-  } catch {
-    // No sound where the browser has none to give.
-  }
-}
-
-function announce(a: Alert, value: number, from: number | null): void {
+export function announce(a: Alert, value: number, from: number | null): void {
   const title = titleOf(a);
   // Without the price it was set from, the price it came from says the way.
   const way = rose(a.condition, a.price, a.startPrice ?? from);
-  const body = `${a.message ? `${a.message} · ` : ''}price ${formatPrice(value, digitsFor(a.market, value))}`;
+  const body = `${a.message ? `${a.message} · ` : ''}${onClose(a.condition) ? 'close' : 'price'} ${formatPrice(value, digitsFor(a.market, value))}`;
   toast({ tone: 'alert', title, body, way, action: () => openMarket(a.market) }, 30_000);
-  chime();
-  // A notice from the system too when the page is out of sight.
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
-    try {
-      const n = new Notification(title, { body, tag: `tradoor-alert-${a.id}` });
-      n.onclick = () => {
-        window.focus();
-        openMarket(a.market);
-        n.close();
-      };
-    } catch {
-      // Some browsers allow notifications only from a service worker.
-    }
-  }
+  // The sound set in Settings, and a notice from the system when the page is out of sight (lib/alert-ring).
+  void import('./alert-ring').then((m) => m.ring(a.id, title, body, () => openMarket(a.market)));
 }
 
 const last = new Map<string, number>();
@@ -249,19 +249,31 @@ function onPrice(market: string, cur: number): void {
   const prev = last.get(market) ?? null;
   last.set(market, cur);
   for (const a of state.alerts) {
-    if (!a.active || a.market !== market || firing.has(a.id) || !fires(a.condition, a.price, prev, cur)) continue;
+    if (onClose(a.condition)) continue;
+    if (!a.active || a.market !== market || firing.has(a.id)) continue;
+    const condition = a.condition as AlertCondition;
+    // Every time: once fired, armed again when the price has gone back from the level.
+    if (a.repeat && a.armed === false) {
+      if (!rearms(condition, a.price, cur)) continue;
+      firing.add(a.id);
+      upsert({ ...a, armed: true });
+      api.updateAlert(a.id, { rearm: true }).then(({ alert }) => upsert(alert), () => {}).finally(() => firing.delete(a.id));
+      continue;
+    }
+    if (!fires(condition, a.price, prev, cur)) continue;
+    if (a.repeat && a.triggeredAt && Date.now() - a.triggeredAt < EVERY_TIME_GAP_MS) continue;
     firing.add(a.id);
-    upsert({ ...a, active: false, triggeredAt: Date.now(), triggerPrice: cur });
+    upsert({ ...a, active: !!a.repeat, armed: false, triggeredAt: Date.now(), triggerPrice: cur });
     announce(a, cur, prev);
-    api.triggerAlert(a.id, cur, prev).then(
-      ({ alert, log }) => {
-        upsert(alert);
-        if (log) setState('log', (list) => [log, ...list]);
-        changed();
-      },
-      () => {},
-    ).finally(() => firing.delete(a.id));
+    api.triggerAlert(a.id, cur, prev).then(recorded, () => {}).finally(() => firing.delete(a.id));
   }
+}
+
+/** A trigger the server took: the alert as it is now, and the log line it wrote. */
+export function recorded({ alert, log }: { alert: Alert; log: AlertLog | null }): void {
+  upsert(alert);
+  if (log) setState('log', (list) => [log, ...list]);
+  changed();
 }
 
 /** One stream per market with an active alert, while this tab is the one watching. */
@@ -269,7 +281,10 @@ function watch(): void {
   createRoot(() => {
     const subs = new Map<string, () => void>();
     createEffect(() => {
-      const want = new Set(state.alerts.filter((a) => a.active).map((a) => a.market));
+      if (state.alerts.some((a) => a.active && onClose(a.condition))) void import('./rule-watch').then((m) => m.watchRules());
+    });
+    createEffect(() => {
+      const want = new Set(state.alerts.filter((a) => a.active && !onClose(a.condition)).map((a) => a.market));
       for (const [m, off] of subs) {
         if (!want.has(m)) {
           off();

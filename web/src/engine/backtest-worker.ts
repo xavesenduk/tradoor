@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The strategy tester's worker, its own Frost Script module beside the chart's
  * engine, so a long backtest never holds a chart up. Two ways to use it:

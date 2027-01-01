@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Candle history for one market at one interval, shared by every chart that
  * reads it.
@@ -8,11 +11,13 @@
  * closed bars are held; the forming one comes from the stream.
  */
 import { decode_partition } from '../wasm/pkg/tradoor_wasm.js';
-import { parseMarket, type MarketRef, type Venue } from '../lib/markets';
-import { nativeOf } from '../lib/native';
+import { parseMarket, type MarketRef } from '../lib/markets';
+import { emptyCols, KEYS } from './cols';
 import { INTERVALS, lacksUtc, marketInterval } from './intervals';
-import { block, isBlocked, reached } from './reach';
-import { isBinance, quietUntil, throttled, throttledError } from '../lib/binance-quiet';
+import { fetchExchange, getJson, intervalEnd, intervalMs, MINUTE, ownFile, pageLimit, rowsIn, type Range, type Row } from './exchange-rest';
+import { nativeOf } from '../lib/native';
+
+export { getJson, intervalEnd, intervalMs, type Range, type Row };
 
 export interface Cols {
   time: Float64Array;
@@ -25,12 +30,7 @@ export interface Cols {
   buy: Float64Array;
 }
 
-const KEYS = ['time', 'open', 'high', 'low', 'close', 'volume', 'buy'] as const;
-
-export function emptyCols(): Cols {
-  const e = () => new Float64Array(0);
-  return { time: e(), open: e(), high: e(), low: e(), close: e(), volume: e(), buy: e() };
-}
+export { emptyCols };
 
 /** Whether two runs of bars are the same bars, to the last figure. */
 export function sameCols(a: Cols, b: Cols): boolean {
@@ -65,6 +65,18 @@ export function sliceCols(c: Cols, from: number, to: number = c.time.length): Co
   return out;
 }
 
+/**
+ * The closed ones of these bars, where they are of a chart's length already, as a minute chart's
+ * are: folding 200,000 of them into themselves takes the engine longer than all it works out of
+ * them. Null: to be folded. Seconds are, for theirs are written over as trades come.
+ */
+export function unfolded(c: Cols, barMs: number, now: number): Cols | null {
+  const { time } = c;
+  // Lengths that fill a day, whose bars open on their own multiples whatever the day (core `align`).
+  if (barMs < 60_000 || 864e5 % barMs || !time.every((t, i) => t % barMs === 0 && !(t <= time[i - 1]!))) return null;
+  return sliceCols(c, 0, lowerBound(time, now - barMs + 1));
+}
+
 /** First index whose time is at or after `t`. */
 export function lowerBound(times: Float64Array, t: number): number {
   let lo = 0;
@@ -83,161 +95,6 @@ export function joinCols(older: Cols, newer: Cols): Cols {
   if (older.time.length === 0) return newer;
   return concatCols([sliceCols(older, 0, lowerBound(older.time, newer.time[0]!)), newer]);
 }
-
-const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
-
-const FIXED: Record<string, number> = {
-  '1m': MINUTE, '5m': 5 * MINUTE, '15m': 15 * MINUTE, '30m': 30 * MINUTE,
-  '1h': HOUR, '2h': 2 * HOUR, '4h': 4 * HOUR, '6h': 6 * HOUR, '12h': 12 * HOUR,
-  '1d': DAY, '1w': 7 * DAY,
-};
-
-/** When the bar that opened at `open` stops trading. Months read the calendar. */
-export function intervalEnd(interval: string, open: number): number {
-  const ms = FIXED[interval];
-  if (ms !== undefined) return open + ms;
-  const d = new Date(open);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-}
-
-export const intervalMs = (interval: string): number => FIXED[interval] ?? 30 * DAY;
-
-// ---------------------------------------------------------------- exchange REST
-
-const BINANCE_SPOT = ['https://api.binance.com', 'https://data-api.binance.vision'];
-let binanceSpotHost = 0;
-
-const BYBIT_INTERVAL: Record<string, string> = {
-  '1m': '1', '5m': '5', '15m': '15', '30m': '30',
-  '1h': '60', '2h': '120', '4h': '240', '6h': '360', '12h': '720',
-  '1d': 'D', '1w': 'W', '1M': 'M',
-};
-
-/** Bars one request returns at most, per venue. */
-const PAGE_LIMIT: Partial<Record<Venue, number>> = {
-  'binance-spot': 1000,
-  'binance-perp': 1500,
-  'bybit-spot': 1000,
-  'bybit-perp': 1000,
-  'okx-spot': 100,
-  'okx-perp': 100,
-  'bitget-spot': 200,
-  'bitget-perp': 200,
-  'hyperliquid-perp': 5000,
-  'kraken-spot': 720,
-  'kraken-perp': 2000,
-  'lighter-perp': 500,
-  index: 2000,
-};
-
-/**
- * The newer exchanges': a bar under the thousand Gate takes, as a range may touch
- * one more than it spans, and every one of them can do that. Bitfinex comes
- * through the relay, where few pages count, and Coinbase serves three hundred.
- */
-const pageLimit = ({ venue }: MarketRef): number => PAGE_LIMIT[venue] ?? (venue === 'coinbase-spot' ? 299 : venue.startsWith('bitfinex') ? 10000 : 999);
-
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/**
- * Exchange hosts this browser could not reach go through the tradoor server
- * instead, which can still reach them. Some networks block the exchanges'
- * names — a phone on an Indonesian carrier — and what one call learns, the
- * rest of the page and its next load are told (see reach).
- */
-// Kraken Futures answers with an empty Access-Control-Allow-Origin, which no browser
-// accepts; Bitfinex's candles and Deribit's chart data with none at all.
-const RELAYED = new Set(['futures.kraken.com', 'api-pub.bitfinex.com', 'www.deribit.com']);
-
-/**
- * A request that has not begun to answer by now is taken as refused: a
- * network that swallows an exchange's requests rather than turn them away
- * would otherwise keep a chart empty for a minute or two.
- */
-const ANSWER_MS = 7_000;
-/**
- * And a whole answer, body and all, not in by now is given up, to be asked
- * for again: a series fetches one thing at a time, so one request left
- * hanging — begun before a phone slept, say — held up every refresh behind it.
- */
-const WHOLE_MS = 30_000;
-
-/**
- * The least time between two requests to a host that counts them tightly:
- * Bitget allows twenty candle requests a second, and a chart's history asked
- * a dozen pages at once, round after round — half of them answered 429, each
- * then waited out a second or more.
- */
-const SPACING_MS: Record<string, number> = { 'api.bitget.com': 70 };
-const nextAt = new Map<string, number>();
-
-async function fetchExchange(url: string): Promise<Response> {
-  const host = new URL(url).host;
-  const spacing = SPACING_MS[host];
-  if (spacing) {
-    const now = Date.now();
-    const at = Math.max(now, nextAt.get(host) ?? 0);
-    nextAt.set(host, at + spacing);
-    if (at > now) await sleep(at - now);
-  }
-  if (!RELAYED.has(host) && !isBlocked(host)) {
-    const abort = new AbortController();
-    const started = Date.now();
-    const timer = setTimeout(() => abort.abort(), ANSWER_MS);
-    try {
-      const res = await fetch(url, { signal: abort.signal });
-      clearTimeout(timer);
-      // Begun: the body has what is left of the whole answer's time.
-      setTimeout(() => abort.abort(), WHOLE_MS - (Date.now() - started));
-      reached(host);
-      return res;
-    } catch (e) {
-      clearTimeout(timer);
-      // A TypeError is the network refusing, an abort the network saying
-      // nothing; neither is the exchange answering.
-      if (!(e instanceof TypeError) && !(e instanceof DOMException && e.name === 'AbortError')) throw e;
-      block(host);
-    }
-  }
-  const abort = new AbortController();
-  setTimeout(() => abort.abort(), WHOLE_MS);
-  return fetch(`/api/relay/rest?url=${encodeURIComponent(url)}`, { signal: abort.signal });
-}
-
-export async function getJson(url: string): Promise<unknown> {
-  const host = new URL(url).host;
-  for (let attempt = 0; ; attempt += 1) {
-    // Binance asked to be left alone: not asked again until its minute turns, or it bans the address.
-    const quiet = quietUntil(host);
-    if (quiet) throw throttledError(quiet);
-    const res = await fetchExchange(url);
-    if (res.ok) return res.json();
-    if ((res.status === 429 || res.status === 418) && isBinance(host)) throw throttledError(throttled(host, res.status));
-    const retryable = res.status === 429 || res.status === 418 || res.status >= 500;
-    if (!retryable || attempt >= 3) throw new Error(`${new URL(url).host} answered ${res.status}`);
-    await sleep(1000 * 2 ** attempt);
-  }
-}
-
-/** api.binance.com is unreachable from some networks; its market-data mirror is not. */
-async function binanceSpot(query: string): Promise<unknown> {
-  for (let i = 0; ; i += 1) {
-    const index = (binanceSpotHost + i) % BINANCE_SPOT.length;
-    try {
-      const body = await getJson(BINANCE_SPOT[index]! + query);
-      binanceSpotHost = index;
-      return body;
-    } catch (e) {
-      if (!(e instanceof TypeError) || i >= BINANCE_SPOT.length - 1) throw e;
-    }
-  }
-}
-
-export type Row = number[];
-export type Range = { start?: number; end?: number };
 
 interface Page {
   cols: Cols;
@@ -279,34 +136,6 @@ export async function formingRows(market: string, interval: string, start: numbe
   return rows.filter((r) => r[0]! >= start && r.slice(1, 5).every(Number.isFinite));
 }
 
-/** The exchange's klines opening inside the range, oldest first, the forming one included. */
-async function rowsIn(ref: MarketRef, interval: string, range: Range, limit: number): Promise<Row[]> {
-  let rows: Row[];
-  if (ref.venue.startsWith('binance')) {
-    const path = ref.venue === 'binance-perp' ? '/fapi/v1/klines' : '/api/v3/klines';
-    let query = `${path}?symbol=${ref.symbol}&interval=${interval}&limit=${limit}`;
-    if (range.start !== undefined) query += `&startTime=${range.start}`;
-    if (range.end !== undefined) query += `&endTime=${range.end}`;
-    const body = ref.venue === 'binance-perp' ? await getJson(`https://fapi.binance.com${query}`) : await binanceSpot(query);
-    if (!Array.isArray(body)) throw new Error('Binance sent an unexpected kline response');
-    rows = (body as unknown[][]).map((r) => [Number(r[0]), Number(r[1]), Number(r[2]), Number(r[3]), Number(r[4]), Number(r[5]), Number(r[9])]);
-  } else if (ref.venue.startsWith('bybit')) {
-    const category = ref.venue === 'bybit-perp' ? 'linear' : 'spot';
-    let url = `https://api.bybit.com/v5/market/kline?category=${category}&symbol=${ref.symbol}&interval=${BYBIT_INTERVAL[interval] ?? interval}&limit=${limit}`;
-    if (range.start !== undefined) url += `&start=${range.start}`;
-    if (range.end !== undefined) url += `&end=${range.end}`;
-    const body = (await getJson(url)) as { retCode?: number; retMsg?: string; result?: { list?: string[][] } };
-    if (body.retCode !== 0) throw new Error(body.retMsg || 'Bybit refused the kline request');
-    // Newest first on Bybit.
-    rows = (body.result?.list ?? []).map((r) => r.slice(0, 6).map(Number)).reverse();
-  } else {
-    // The other exchanges' loaders come with the first market on one of them.
-    const { venueRows } = await import('./history-venues');
-    rows = await venueRows(ref, await nativeOf(`${ref.venue}:${ref.symbol}`), interval, range, limit, getJson);
-  }
-  return rows;
-}
-
 // ---------------------------------------------------------------- stored partitions
 
 interface PartitionInfo {
@@ -334,38 +163,46 @@ function manifest(ref: MarketRef): Promise<Manifest | null> {
   if (hit && Date.now() - hit.at < MANIFEST_TTL_MS) return hit.value;
   // Anything but a manifest — a 404, a proxy error, an HTML fallback page —
   // means the market is not archived here, not that the chart is broken.
-  const value = fetch(`/data/${key}/manifest.json`, { cache: 'no-cache' })
-    .then((r) => (r.ok ? (r.json() as Promise<Manifest>) : null))
-    .catch(() => null);
+  const value = ownFile(`/data/${key}/manifest.json`, async (r) => (r.ok ? ((await r.json()) as Manifest) : null), { cache: 'no-cache' }).catch(() => null);
   manifests.set(key, { at: Date.now(), value });
   return value;
 }
 
-async function fetchPartition(ref: MarketRef, base: string, { period, sha256 }: PartitionInfo): Promise<Cols> {
-  const res = await fetch(`/data/${ref.venue}/${ref.symbol}/${base}/${period}.tdc.gz?v=${sha256?.slice(0, 12) ?? ''}`);
-  if (!res.ok) throw new Error(`history file ${base}/${period} answered ${res.status}`);
-  let bytes = new Uint8Array(await res.arrayBuffer());
+async function fetchPartition(ref: MarketRef, base: string, file: PartitionInfo): Promise<Cols> {
+  const { period, sha256 } = file;
+  // A month or a year of them may be in this browser already; a day never is.
+  const own = period.length < 8 && (await kept?.().then((k) => k.file(`${ref.venue}:${ref.symbol}|${base}`, file, decode), () => null));
+  if (own) return own;
+  let bytes = await ownFile(`/data/${ref.venue}/${ref.symbol}/${base}/${period}.tdc.gz?v=${sha256?.slice(0, 12) ?? ''}`, async (res) => {
+    if (!res.ok) throw new Error(`history file ${base}/${period} answered ${res.status}`);
+    return new Uint8Array(await res.arrayBuffer());
+  });
   // Still gzip unless a server in between set Content-Encoding and the browser inflated it.
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
     const inflated = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
     bytes = new Uint8Array(await new Response(inflated).arrayBuffer());
   }
-  return decode_partition(bytes) as unknown as Cols;
+  return decode(bytes);
 }
 
 /** Oldest first, skipping any file that overlaps one before it. */
 function disjoint(list: readonly PartitionInfo[]): PartitionInfo[] {
   const out: PartitionInfo[] = [];
   for (const p of [...list].sort((a, b) => a.firstOpen - b.firstOpen)) {
-    if (out.length === 0 || p.firstOpen > out[out.length - 1]!.lastOpen) out.push(p);
+    if (out.length === 0 || p.firstOpen > out.at(-1)!.lastOpen) out.push(p);
   }
   return out;
 }
 
 // ---------------------------------------------------------------- series
 
-/** `ratio`: one market priced in another, its two sides each archive or exchange. */
-export type SeriesSource = 'archive' | 'exchange' | 'ratio';
+/** The reader of what this browser keeps, and of stretches far back (kept.ts): a file of its own, loaded by the worker when first needed. */
+let kept: (() => Promise<typeof import('./kept').kept>) | null = null;
+export const readKept = (load: typeof kept): void => void (kept = load);
+const decode = (bytes: Uint8Array): Cols => decode_partition(bytes) as unknown as Cols;
+
+/** `ratio`: one market priced in another, its two sides each archive or exchange. `trades`: seconds built from the market's trades, `bars`: ticks and ranges built from them (seconds.ts). */
+export type SeriesSource = 'archive' | 'exchange' | 'ratio' | 'trades' | 'bars';
 
 /** What a chart reads its candles from: one market's series, or one market
  *  priced in another (see ratio.ts). */
@@ -376,8 +213,14 @@ export interface CandleSeries {
   readonly source: SeriesSource;
   subscribe(listener: () => void): () => void;
   ensure(bars: number): Promise<void>;
-  older(): Promise<boolean>;
+  older(want?: number): Promise<boolean>;
   refreshTail(force?: boolean): Promise<void>;
+  /** The closed bars opening from `from` and before `to`, read apart from those held: for a chart taken far back (mini.ts). None where a market's bars are built from its live trades. */
+  between?(from: number, to: number): Promise<Cols>;
+  /** Where its stored files begin; 0 where the exchange is asked, and only it knows. */
+  readonly first?: number;
+  /** The most bars `between` should be asked for at once, where an exchange answers a page at a time. */
+  readonly most?: number;
 }
 
 /** Base bars fetched per scroll past the oldest one held. */
@@ -385,11 +228,13 @@ const OLDER_BARS = 5_000;
 /** Enough to draw a chart with at once: a screenful, and EMA 200 warmed. */
 const FIRST_BARS = 600;
 /** Intervals of a fixed length, whose pages can be worked out in advance. */
-const EXACT_INTERVALS = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w']);
+const EXACT_INTERVALS = new Set(['1s', '1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w']);
 const MAX_TAIL_PAGES = 12;
 /** Between the chunks of history loaded behind a chart's first screen. */
 const BACKFILL_PAUSE_MS = 500;
 const TAIL_THROTTLE_MS = 30_000;
+/** A bar closed this recently is read again: the exchange may not have had it final. */
+const YOUNG_BAR_MS = 10_000;
 /** A series nobody reads is dropped after this long — a deep 1m history is large. */
 /** How long a series with no chart on it is kept: long enough that going back
  *  to a market, or to a tab left open, costs nothing. */
@@ -400,10 +245,21 @@ const registry = new Map<string, Series>();
 export class Series {
   cols: Cols = emptyCols();
   exhausted = false;
+  /**
+   * Older bars held apart from `cols`, a stretch between them not read yet:
+   * the pages since them ran out first (`tailFrom`), as where the server's
+   * files stopped weeks ago. Joined at once, a chart drew the two as
+   * neighbours, a jump in price that never was. Scrolling back reads the
+   * stretch first (`olderChunk`), and they are joined once it is whole. With
+   * them, when the first bar after them opens.
+   */
+  private behind: [Cols, number] | null = null;
   private readonly listeners = new Set<() => void>();
   private chain: Promise<unknown> = Promise.resolve();
   private tailAt = 0;
   private evictTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly first: number;
+  readonly most: number;
 
   constructor(
     private readonly key: string,
@@ -412,7 +268,10 @@ export class Series {
     readonly source: SeriesSource,
     /** Stored files not loaded yet, oldest first. */
     private readonly partitions: PartitionInfo[],
-  ) {}
+  ) {
+    this.first = partitions[0]?.firstOpen ?? 0;
+    this.most = source === 'archive' ? Number.POSITIVE_INFINITY : MAX_TAIL_PAGES * pageLimit(ref);
+  }
 
   subscribe(listener: () => void): () => void {
     clearTimeout(this.evictTimer);
@@ -455,21 +314,29 @@ export class Series {
       // next one closed: an hour on an hour's bars. Nothing closed, nothing
       // is asked; the exchange not answering leaves what is held.
       if (held) {
-        const before = this.cols.time.length;
+        const was = this.cols;
         await this.tail().catch(() => undefined);
-        if (this.cols.time.length !== before) this.emit();
+        if (this.cols !== was) this.emit();
       }
     });
     // The rest a chunk at a time, each queued anew behind whatever was asked
     // meanwhile: in one piece, a second chart on these bars waited on all of
     // it for its first screen — sixty of Bitget's 200-bar pages, twenty
     // seconds. A pause between chunks keeps under the exchanges' rates.
+    // A chunk the exchange refused is asked again 2, 8 and 32 s later: given
+    // up, the chart kept its first screen and never scrolled further back.
+    let failures = 0;
     const more = async () => {
       if (this.cols.time.length >= bars || this.exhausted) return;
       const before = this.cols.time.length;
-      if ((await this.olderChunk(bars - before)) === 0) this.exhausted = true;
+      try {
+        if ((await this.olderChunk(bars - before)) === 0) this.exhausted = true;
+        failures = 0;
+      } catch {
+        if (++failures > 3) return;
+      }
       if (this.cols.time.length !== before) this.emit();
-      if (this.cols.time.length < bars && !this.exhausted) setTimeout(() => void this.run(more), BACKFILL_PAUSE_MS);
+      if (this.cols.time.length < bars && !this.exhausted) setTimeout(() => void this.run(more), BACKFILL_PAUSE_MS * 4 ** failures);
     };
     // The first chunk waits too, so another chart's first screen asked in the
     // same moment — the Values panel's, a second chart's — goes ahead of it.
@@ -481,22 +348,21 @@ export class Series {
     if (this.cols.time.length === 0 && this.source === 'archive') {
       // The stored files and the bars since them are fetched together: the
       // manifest already says where the newest file ends.
-      const newest = this.partitions.length > 0 ? this.partitions[this.partitions.length - 1]!.lastOpen : 0;
+      const newest = this.partitions.at(-1)?.lastOpen ?? 0;
       const [, tail] = await Promise.all([this.loadPartitions(bars), this.tailFrom(intervalEnd(this.interval, newest))]);
       const held = this.cols.time;
-      const from = held.length > 0 ? intervalEnd(this.interval, held[held.length - 1]!) : 0;
-      this.cols = joinCols(this.cols, sliceCols(tail, lowerBound(tail.time, from)));
+      this.addTail(tail, held.length > 0 ? intervalEnd(this.interval, held.at(-1)!) : 0);
     }
     while (this.cols.time.length < bars && !this.exhausted) {
       if ((await this.olderChunk(bars - this.cols.time.length)) === 0) this.exhausted = true;
     }
   }
 
-  /** Load bars older than the oldest held. Resolves false once there are none. */
-  older(): Promise<boolean> {
+  /** Load bars older than the oldest held, `want` or a few more. Resolves false once there are none. */
+  older(want = OLDER_BARS): Promise<boolean> {
     return this.run(async () => {
       if (this.exhausted) return false;
-      const added = await this.olderChunk(OLDER_BARS);
+      const added = await this.olderChunk(want);
       if (added === 0) this.exhausted = true;
       else this.emit();
       return added > 0;
@@ -510,16 +376,68 @@ export class Series {
     if (!force && Date.now() - this.tailAt < TAIL_THROTTLE_MS) return Promise.resolve();
     this.tailAt = Date.now();
     return this.run(async () => {
-      const before = this.cols.time.length;
+      const was = this.cols;
       await this.tail();
-      if (this.cols.time.length !== before) this.emit();
+      if (this.cols !== was) this.emit();
     });
   }
 
+  /** Add the bars read since `from`, or start from them where they do not reach back that far. */
+  private addTail([cols, whole]: [Cols, boolean], from: number): void {
+    if (whole) this.cols = joinCols(this.cols, sliceCols(cols, lowerBound(cols.time, from)));
+    else {
+      // Already apart from older bars: those between the two holes are read again with them.
+      this.behind ??= [this.cols, from];
+      this.cols = cols;
+      this.exhausted = false;
+    }
+  }
+
   private async olderChunk(want: number): Promise<number> {
+    if (this.behind) {
+      const [older, from] = this.behind;
+      const added = await this.pageBack(Math.min(want, Math.ceil((this.cols.time[0]! - from) / intervalMs(this.interval))));
+      // The exchange having no more before they are reached leaves nothing to wait for.
+      if (this.cols.time[0]! > from && !this.exhausted) return added;
+      this.behind = null;
+      this.exhausted = false;
+      this.cols = joinCols(older, this.cols);
+      return 1;
+    }
     if (this.source === 'archive' && this.partitions.length > 0) return this.loadPartitions(want);
+    const end = this.cols.time[0];
+    const own = this.source === 'exchange' && end !== undefined ? await kept?.() : null;
+    const got = own && (await own.read(this.key, end!, want, decode));
+    if (got) {
+      const all = concatCols(got.parts);
+      const loaded = sliceCols(all, 0, lowerBound(all.time, end!));
+      this.cols = joinCols(loaded, this.cols);
+      this.exhausted = got.all;
+      if (loaded.time.length > 0 || got.all) return loaded.time.length;
+    }
     // Before the first stored file, or a market with none: page back through the exchange.
-    return this.pageBack(want);
+    const added = await this.pageBack(want);
+    // What was fetched, to be kept for next time (kept.ts `told`).
+    if (added > 0 && this.source === 'exchange') void kept?.().then((k) => k.told(this.key, end ?? 1e15, this.cols));
+    return added;
+  }
+
+  async between(from: number, to: number): Promise<Cols> {
+    const { key, ref, interval } = this;
+    const files = this.source === 'archive' ? disjoint((await manifest(ref))?.bases[interval] ?? []) : [];
+    return (await kept!()).between(
+      {
+        key,
+        files,
+        decode,
+        ms: intervalMs(interval),
+        limit: pageLimit(ref),
+        file: (i) => fetchPartition(ref, interval, files[i]!),
+        page: async (start, end) => (await klines(ref, interval, { start, end })).cols,
+      },
+      from,
+      to,
+    );
   }
 
   private async loadPartitions(want: number): Promise<number> {
@@ -588,40 +506,44 @@ export class Series {
     const before = this.cols.time.length;
     this.cols = joinCols(loaded, this.cols);
     // The oldest window coming back empty is the start of the market.
-    if (pages[pages.length - 1]!.cols.time.length === 0) this.exhausted = true;
+    if (pages.at(-1)!.cols.time.length === 0) this.exhausted = true;
     return this.cols.time.length - before;
   }
 
   private async tail(): Promise<void> {
     const times = this.cols.time;
     if (times.length === 0) return;
-    const from = intervalEnd(this.interval, times[times.length - 1]!);
-    const tail = await this.tailFrom(from);
-    this.cols = joinCols(this.cols, sliceCols(tail, lowerBound(tail.time, from)));
+    const last = times.at(-1)!;
+    // A bar that closed seconds ago may have been read before the exchange had it
+    // final: asked for again, the newer copy wins (joinCols).
+    const from = Date.now() - intervalEnd(this.interval, last) < YOUNG_BAR_MS ? last : intervalEnd(this.interval, last);
+    this.addTail(await this.tailFrom(from), from);
   }
 
-  /** The bars that closed since `from`, without touching what is held. */
-  private async tailFrom(from: number): Promise<Cols> {
+  /** The bars that closed since `from`, without touching what is held, and whether they reach back to it. */
+  private async tailFrom(from: number): Promise<[Cols, boolean]> {
     this.tailAt = Date.now();
     const now = Date.now();
-    if (from <= 0 || intervalEnd(this.interval, from) > now) return emptyCols(); // the next bar has not closed yet
+    if (from <= 0 || intervalEnd(this.interval, from) > now) return [emptyCols(), true]; // the next bar has not closed yet
     const limit = pageLimit(this.ref);
     const pages: Cols[] = [];
+    let whole = true;
     if ((now - from) / intervalMs(this.interval) < limit - 1) {
       pages.push((await klines(this.ref, this.interval, { start: from, end: now })).cols);
     } else {
       // A long gap — the recorder has not run for a while. Newest first, so the
       // chart is current even if the pages run out before the gap is closed.
       let end = now;
-      for (let i = 0; i < MAX_TAIL_PAGES; i += 1) {
+      whole = false;
+      for (let i = 0; i < MAX_TAIL_PAGES && !whole; i += 1) {
         const page = await klines(this.ref, this.interval, { end });
-        if (page.cols.time.length === 0) break;
         pages.unshift(page.cols);
-        if (page.cols.time[0]! <= from || page.raw < limit) break;
+        // A page not full, an empty one too, is all the exchange has.
+        whole = page.raw < limit || page.cols.time[0]! <= from;
         end = page.cols.time[0]! - 1;
       }
     }
-    return concatCols(pages);
+    return [concatCols(pages), whole];
   }
 }
 
@@ -652,20 +574,25 @@ function probeUtc(market: string, ref: MarketRef): Promise<void> {
 }
 
 /**
- * The series behind a chart: stored partitions at `base` when the market has
- * them, the exchange at `interval` when it does not.
+ * The series behind a chart: stored partitions at `interval`, or at `base`,
+ * when the market has them, the exchange at `interval` when it does not.
  */
 export async function openSeries(market: string, base: string, interval: string): Promise<Series> {
   const ref = parseMarket(market);
   if (!ref) throw new Error(`not a market: ${market}`);
-  const stored = (await manifest(ref))?.bases[base] ?? [];
+  const bases = (await manifest(ref))?.bases;
+  // The chart's own length where it is kept (an exchange that keeps few bars of each: Hyperliquid), else the base.
+  const kept = bases?.[interval]?.length ? interval : base;
+  const stored = bases?.[kept] ?? [];
   const source: SeriesSource = stored.length > 0 ? 'archive' : 'exchange';
   if (source === 'exchange') await probeUtc(market, ref);
   // A length the exchange lacks is fetched shorter and folded by the chart.
-  const at = source === 'archive' ? base : marketInterval(market, ref.venue, interval);
+  const at = source === 'archive' ? kept : marketInterval(market, ref.venue, interval);
   const key = `${market}|${at}`;
   let series = registry.get(key);
-  if (!series) {
+  // One that came back with no bars at all is asked again, not kept: an empty
+  // first answer of the exchange's left a chart blank for the quarter hour it is kept.
+  if (!series || (series.exhausted && series.cols.time.length === 0)) {
     series = new Series(key, ref, at, source, disjoint(stored));
     registry.set(key, series);
   }

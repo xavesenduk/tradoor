@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * A long or short position's Inputs, laid out as rsalianto's trade form: the
- * strategy it was taken on, its prices and size, what those come to, the legs
- * drawn with it — partial take profits, partial cut losses, added entries — and,
+ * A long or short position's Inputs, laid out as rsalianto's trade form: its
+ * prices and size, what those come to, the legs drawn with it — partial take
+ * profits, partial cut losses, added entries — the strategy it was taken on, and,
  * for a browser signed in to keep a journal, its notes and a close by hand. The
  * prices, the size and the legs are the drawing's and show on the chart as they
  * are typed; the strategy, the notes and the close are the journal's trade's,
@@ -13,16 +16,18 @@ import { api } from '../lib/api';
 import type { Style } from '../lib/drawing-style';
 import { Icon } from '../lib/icons';
 import { cents, coinsFor, figures, figuresOf, fits, fullEntry, lossPerCoin, marginFor, MAX_LEGS, parseLegs, serializeLegs, type DrawnLeg } from '../journal/legs';
-import { book, FILL_LABEL, journalApi, localInput, money, pnl, rMultiple, rText, stamp, STATUS_LABEL, type LegKind, type Trade, type TradePatch } from '../journal/model';
+import { book, FILL_LABEL, journalApi, localInput, money, pnl, rMultiple, rText, stamp, STATUS_LABEL, typedTime, type LegKind, type Trade, type TradePatch } from '../journal/model';
 import { Readout } from '../journal/Readout';
+import { say } from '../journal/say';
+import { SPLITS } from '../journal/steps';
 import { StrategyPicker } from '../journal/strategies';
-import { NumField } from './NumField';
-import { tl } from '../lib/i18n';
+import { NumField } from './controls';
+import { tl, tlf } from '../lib/i18n';
 
-const LEG_GROUPS: { kind: LegKind; title: string; tip: string }[] = [
-  { kind: 'take', title: 'Partial take profit', tip: 'A partial take profit: part of the position off on the way to the target' },
-  { kind: 'cut', title: 'Partial cut loss', tip: 'A partial cut loss: part of the position cut on the way to the stop' },
-  { kind: 'add', title: 'Average entry', tip: 'An added entry: more bought (sold, for a short) at another price, averaging the entry' },
+const LEG_GROUPS: { kind: LegKind; group: string; title: string; tip: string }[] = [
+  { kind: 'take', group: 'TP in parts', title: 'Partial take profit', tip: 'A partial take profit: part of the position off on the way to the target' },
+  { kind: 'cut', group: 'SL in parts', title: 'Partial cut loss', tip: 'A partial cut loss: part of the position cut on the way to the stop' },
+  { kind: 'add', group: 'More entries', title: 'Average entry', tip: 'An added entry: more bought (sold, for a short) at another price, averaging the entry' },
 ];
 const WHERE: Record<LegKind, string> = {
   take: 'between the entry and the target',
@@ -36,7 +41,9 @@ export function PositionTicket(props: {
   style: Style;
   points: DrawingPoint[];
   precision: number;
-  set(key: string, v: string | number): void;
+  /** Whether it can be a trade in the journal: not on a training or a ratio chart, nor the picture of a trade. */
+  tradable: boolean;
+  set(key: string, v: string | number | boolean): void;
   merge(values: Style): void;
   setPrice(i: number, price: number): void;
   num(key: string, fallback: number): number;
@@ -119,16 +126,26 @@ export function PositionTicket(props: {
       })
       .catch(() => setSignedIn(false));
   });
+  /** Whether the drawing keeps a trade in the journal in step with it: unless told not to. */
+  const synced = () => props.tradable && props.style.journal !== false;
+  /** What was said of its trade, or done to it by hand, which taking the drawing out of the journal leaves there. */
+  const written = () => {
+    const t = trade();
+    return t !== null && (!t.auto || t.strategy !== '' || t.notes !== '' || t.tags.length > 0);
+  };
   props.register(async () => {
-    if (!signedIn()) return;
+    if (!signedIn() || !synced()) return;
     // A position drawn before signing in has its trade once the drawing is saved.
     const t = trade() ?? mine(await journalApi.trades());
     if (!t) return;
+    // What was typed here, against what the dialog opened with: a trade that is this drawing's again since then has words
+    // of its own, not seen here, which an empty box must not wipe and new ones go under.
+    const was = trade() ?? { strategy: '', notes: '' };
     const patch: TradePatch = {};
-    if (strategy() !== t.strategy) patch.strategy = strategy();
-    if (notes() !== t.notes) patch.notes = notes();
+    if (strategy() !== was.strategy) patch.strategy = strategy();
+    if (notes() !== was.notes) patch.notes = trade() === null && t.notes !== '' ? `${t.notes}\n${notes()}` : notes();
     const x = Number(exitPrice());
-    if (exitPrice().trim() !== '' && x > 0) Object.assign(patch, { status: 'closed', exit: x, closedAt: new Date(exitAt()).getTime() || Date.now() });
+    if (exitPrice().trim() !== '' && x > 0) Object.assign(patch, { status: 'closed', exit: x, closedAt: typedTime(exitAt()) || Date.now() });
     if (Object.keys(patch).length > 0) await journalApi.update(t.id, patch);
   });
   const settled = () => {
@@ -138,14 +155,15 @@ export function PositionTicket(props: {
 
   const field = (label: string, input: JSX.Element, hint?: () => string, tone?: string) => (
     <label class="tfield">
-      <span class="tlabel">{label}</span>
+      <span class="tlabel">{tl(label)}</span>
       <div class="trow">{input}</div>
       <Show when={hint?.()}>{(h) => <span class={`thint num ${tone ?? ''}`}>{h()}</span>}</Show>
     </label>
   );
   const pctText = (price: number) => `${movePct(price) > 0 ? '+' : ''}${movePct(price).toFixed(2)}%`;
   const rr = () => made().rr;
-  const legName = (kind: LegKind) => (kind === 'take' ? 'TP' : kind === 'cut' ? 'SL' : 'Add');
+  /** Every leg of a kind together, in per cent of the entry's size. */
+  const percentOf = (kind: LegKind) => legs().reduce((sum, l) => sum + (l.kind === kind ? l.percent : 0), 0);
   // The legs in one list: takes, then cuts, then adds, each numbered in its kind.
   const listed = createMemo(() =>
     LEG_GROUPS.flatMap((g) =>
@@ -158,10 +176,6 @@ export function PositionTicket(props: {
 
   return (
     <div class="ticket">
-      <Show when={signedIn() !== false} fallback={<p class="tnote">{tl('Strategy and notes go to the journal once you sign in with Telegram (Journal, in the top bar).')}</p>}>
-        <StrategyPicker value={strategy()} onChange={setStrategy} />
-      </Show>
-
       <div class="tgrid">
         {field('Entry', <NumField value={round(entry())} onValue={(v) => props.setPrice(0, v)} step={tick()} label="Entry price" />)}
         {field('Stop loss', <NumField value={round(stop())} onValue={(v) => props.setPrice(1, v)} step={tick()} label="Stop loss" />, () => pctText(stop()), 'bear')}
@@ -172,10 +186,10 @@ export function PositionTicket(props: {
           <span class="tlabel">{tl('When the stop moves, keep')}</span>
           <div class="tkeep">
             <button classList={{ on: byMargin() }} data-tip="The size stays; the risk is what the stop then costs" onClick={keepMargin}>
-              {tl('Margin')}
+              <span>{tl('Margin')}</span>
             </button>
             <button classList={{ on: !byMargin() }} data-tip="The risk stays; the size is what it then buys" onClick={keepRisk}>
-              {tl('Risk')}
+              <span>{tl('Risk')}</span>
             </button>
           </div>
         </div>
@@ -197,14 +211,14 @@ export function PositionTicket(props: {
               () => (inPercent() ? `= $${riskAmount().toFixed(2)}` : ''),
             )}
           >
-            {field('Risk $', <NumField value={cents(made().loss)} onValue={(v) => v > 0 && lossPerCoin(entry(), stop(), live(), dir) > 0 && setCoins(v / lossPerCoin(entry(), stop(), live(), dir))} label="Risk" />, () => `${((made().loss / account()) * 100).toFixed(2)}% of account`)}
+            {field('Risk $', <NumField value={cents(made().loss)} onValue={(v) => v > 0 && lossPerCoin(entry(), stop(), live(), dir) > 0 && setCoins(v / lossPerCoin(entry(), stop(), live(), dir))} label="Risk" />, () => tlf('{0}% of account', ((made().loss / account()) * 100).toFixed(2)))}
           </Show>
         </div>
         <Readout figures={made()} hasLegs={live().some((l) => l.kind !== 'take')} avgEntry={hasAdds() ? String(round(fullEntry(entry(), coins(), live()))) : null} />
       </div>
       <details class="tmore">
         <summary class="num">
-          {tl('Account')} {account().toLocaleString('en-US')} {tl('· Lot')} {lot()} {tl('· Qty precision')} {props.str('qtyDecimals', '') === '' ? 'default' : props.str('qtyDecimals', '')}
+          {tl('Account')} {account().toLocaleString('en-US')} {tl('· Lot')} {lot()} {tl('· Qty precision')} {props.str('qtyDecimals', '') === '' ? tl('default') : props.str('qtyDecimals', '')}
         </summary>
         <div class="tgrid">
           {field('Account size', <NumField value={account()} onValue={(v) => v > 0 && props.set('account', v)} label="Account size" />)}
@@ -219,53 +233,107 @@ export function PositionTicket(props: {
         </div>
       </details>
 
-      <div class="tlegs">
-        <div class="tlegs-head">
-          <span class="tlabel tlegs-title">Partials &amp; averaging</span>
-          <span class="grow" />
-          <For each={LEG_GROUPS}>
-            {(g) => (
-              <button class={`tadd ${g.kind}`} data-tip={g.tip} disabled={legs().length >= MAX_LEGS} onClick={() => addLeg(g.kind)}>
-                <Icon name="plus" size={10} />
-                <span>{legName(g.kind)}</span>
-              </button>
-            )}
-          </For>
-        </div>
-        {/* By place, not by item: each row keeps its fields, and the focus, as a price in it is typed. */}
-        <Index each={listed()}>
-          {(x) => {
-            const ok = () => fits(x().l, entry(), stop(), target());
-            const moved = () => (x().l.percent / 100) * coins();
-            return (
-              <div classList={{ tleg: true, bad: !ok() }} data-tip={ok() ? undefined : `Left out: a level here goes ${WHERE[x().l.kind]}`}>
-                <span class={`tleg-name ${x().l.kind}`}>
-                  {legName(x().l.kind)}
-                  {x().n}
-                </span>
-                <NumField value={round(x().l.price)} onValue={(v) => editLeg(x().i, { price: v })} step={tick()} label={`${x().g.title} ${x().n} price`} />
-                <span class="tpct">
-                  <NumField value={x().l.percent} onValue={(v) => v > 0 && v <= 1000 && editLeg(x().i, { percent: v })} step={5} label={`${x().g.title} ${x().n} percent`} />%
-                </span>
-                <span class="thint num" data-tip={x().l.kind === 'add' ? 'Coins added' : 'Coins moved, and what they make against the entry'}>
-                  {x().l.kind === 'add' ? `+${qtyText(moved() / lot())}` : money((x().l.price - entry()) * dir * moved())}
-                </span>
-                <button class="iconbtn" aria-label={tl('Remove')} onClick={() => removeLeg(x().i)}>
-                  <Icon name="close" size={12} />
+      <For each={LEG_GROUPS}>
+        {(g) => {
+          const own = () => listed().filter((x) => x.g === g);
+          const shares = () => own().map((x) => x.l.percent);
+          const on = (parts: readonly number[]) => shares().every((p, i) => p === parts[i]);
+          // What the stop or the target itself closes: the entry's size and what was added, less what went on the way.
+          const left = () => 100 + percentOf('add') - percentOf(g.kind);
+          // In coins once more was added: a share of the entry's size would read past the whole.
+          const rest = () => (percentOf('add') > 0 ? qtyText(((left() / 100) * coins()) / lot()) : `${Number(left().toFixed(2))}%`);
+          return (
+            <section class={`tlegs ${g.kind}`}>
+              <div class="tlegs-head">
+                <span class="tlabel tlegs-title">{tl(g.group)}</span>
+                <Show when={g.kind !== 'add' && own().length > 0 && SPLITS[own().length + 1]}>
+                  {(list) => (
+                    <span class="tsplits num" role="group" aria-label={tl('Split it')}>
+                      <For each={list()}>
+                        {(parts) => (
+                          <button classList={{ on: on(parts) }} aria-pressed={on(parts)} data-tip={tlf('Split it {0}', parts.map((p) => `${p}%`).join(', '))} onClick={() => setLegs(legs().map((l, i) => ({ ...l, percent: parts[own().findIndex((x) => x.i === i)] ?? l.percent })))}>
+                            <span>{parts.join('/')}</span>
+                          </button>
+                        )}
+                      </For>
+                    </span>
+                  )}
+                </Show>
+                <button class={`tadd ${g.kind}`} data-tip={g.tip} disabled={legs().length >= MAX_LEGS} onClick={() => addLeg(g.kind)}>
+                  <Icon name="plus" size={10} />
+                  <span>{tl(g.kind === 'add' ? 'Entry' : 'Partial')}</span>
                 </button>
               </div>
-            );
-          }}
-        </Index>
-      </div>
+              {/* By place, not by item: each row keeps its fields, and the focus, as a price in it is typed. */}
+              <Index each={own()}>
+                {(x) => {
+                  const ok = () => fits(x().l, entry(), stop(), target());
+                  const moved = () => (x().l.percent / 100) * coins();
+                  return (
+                    <div classList={{ tleg: true, bad: !ok() }} data-tip={ok() ? undefined : tlf('Left out: a level here goes {0}', tl(WHERE[g.kind]))}>
+                      <span class="tleg-n num">{x().n}</span>
+                      <NumField value={round(x().l.price)} onValue={(v) => editLeg(x().i, { price: v })} step={tick()} label={tlf('{0} {1} price', tl(g.title), x().n)} />
+                      <span class="tpct">
+                        <NumField value={x().l.percent} onValue={(v) => v > 0 && v <= 1000 && editLeg(x().i, { percent: v })} step={5} label={tlf('{0} {1} percent', tl(g.title), x().n)} />%
+                      </span>
+                      <span class={`thint num ${g.kind === 'take' ? 'bull' : g.kind === 'cut' ? 'bear' : ''}`} data-tip={g.kind === 'add' ? 'Coins added' : 'Coins moved, and what they make against the entry'}>
+                        {g.kind === 'add' ? `+${qtyText(moved() / lot())}` : money((x().l.price - entry()) * dir * moved())}
+                      </span>
+                      <button class="iconbtn" aria-label={tl('Remove')} onClick={() => removeLeg(x().i)}>
+                        <Icon name="close" size={12} />
+                      </button>
+                    </div>
+                  );
+                }}
+              </Index>
+              <Show when={own().length > 0}>
+                <p class="tleg-rest num">
+                  {g.kind === 'add'
+                    ? tlf('Average entry {0}', String(round(fullEntry(entry(), coins(), live()))))
+                    : left() > 0
+                      ? tlf(g.kind === 'take' ? 'The target closes the rest, {0}' : 'The stop closes the rest, {0}', rest())
+                      : tl('Nothing is left for the last one: make a share smaller')}
+                </p>
+              </Show>
+            </section>
+          );
+        }}
+      </For>
 
-      <Show when={signedIn()}>
+      <Show when={props.tradable && signedIn()}>
+        <div class="tjournal">
+          <div class="tjournal-say">
+            <span class="tlabel" id="tjournal-name">
+              {tl('Sync with the journal')}
+            </span>
+            <p class="tnote">
+              {tl(
+                synced()
+                  ? 'It is a trade in your journal, and changes there as you change it here.'
+                  : trade() === null
+                    ? 'Only a drawing: it is not in your journal.'
+                    : written()
+                      ? 'Its trade stays in your journal with what you wrote, and no longer follows this drawing.'
+                      : 'Only a drawing: its trade leaves your journal when you press Ok.',
+              )}
+            </p>
+          </div>
+          <button class="switch" classList={{ on: synced() }} role="switch" aria-checked={synced()} aria-labelledby="tjournal-name" onClick={() => props.set('journal', !synced())} />
+        </div>
+      </Show>
+      <Show when={signedIn() !== false} fallback={<p class="tnote">{tl('Strategy and notes go to the journal once you sign in with Telegram (Journal, in the top bar).')}</p>}>
+        <Show when={synced()}>
+          <StrategyPicker value={strategy()} onChange={setStrategy} />
+        </Show>
+      </Show>
+
+      <Show when={signedIn() && synced()}>
         <textarea class="dinput tnotes" rows={2} maxLength={4000} aria-label={tl('Notes')} placeholder={tl('Notes: setup, emotions, lessons learned…')} value={notes()} onInput={(e) => setNotes(e.currentTarget.value)} />
         <Show
           when={!settled()}
           fallback={
             <p class="tnote num">
-              {STATUS_LABEL[trade()!.status]} {stamp(trade()!.closedAt)} · {money(pnl(trade()!))} · {rText(rMultiple(trade()!))}
+              {say(STATUS_LABEL[trade()!.status])} {stamp(trade()!.closedAt)} · {money(pnl(trade()!))} · {rText(rMultiple(trade()!))}
             </p>
           }
         >
@@ -279,11 +347,11 @@ export function PositionTicket(props: {
         </Show>
       </Show>
 
-      <Show when={trade()}>
+      <Show when={synced() && trade()}>
         {(t) => (
           <div class="tstatus num">
             <span class="tlabel">{tl('Journal')}</span>
-            <span>{STATUS_LABEL[t().status]}</span>
+            <span>{say(STATUS_LABEL[t().status])}</span>
             <Show when={t().status === 'planned'}>
               <span class="dim">{tl('waiting for the entry')}</span>
             </Show>
@@ -293,7 +361,7 @@ export function PositionTicket(props: {
             <For each={t().fills.filter((f) => f.kind !== 'entry')}>
               {(f) => (
                 <span class="dim">
-                  {FILL_LABEL[f.kind]} {qtyText(f.qty / lot())} @ {round(f.price)} · {stamp(f.at)}
+                  {tl(FILL_LABEL[f.kind])} {qtyText(f.qty / lot())} @ {round(f.price)} · {stamp(f.at)}
                 </span>
               )}
             </For>

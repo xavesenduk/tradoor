@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
+/**
+ * The order system's use, as counted for the status page: which fills come
+ * from orders tradoor placed (each exchange's own id carries tradoor's mark),
+ * and the rows sent for them. Only the exchange's account goes, hashed by the
+ * server; never a key.
+ */
+import type { AccountRef, Fill, Venue } from './protocol';
+
+/** The top seven bits of a Lighter order id tradoor made (ids are under 2^47). */
+export const LIGHTER_TAG = 0x5d;
+
+/** Whether this order id is one tradoor made. */
+export function ours(venue: Venue, cloid: string | undefined): boolean {
+  if (!cloid) return false;
+  switch (venue) {
+    case 'hyperliquid':
+      return cloid.toLowerCase().startsWith('0x7d0a');
+    case 'bitget':
+    case 'bybit':
+    case 'okx':
+    case 'bingx':
+    case 'bitunix':
+      return cloid.startsWith('td');
+    case 'gate':
+      return cloid.startsWith('t-td');
+    case 'binance':
+      // Binance's partner code, when there is one, comes before tradoor's mark.
+      return /^(x-.+)?td/.test(cloid);
+    // Training's are paper: never counted as trading.
+    case 'paper':
+      return false;
+    case 'lighter': {
+      const n = Number(cloid);
+      return Number.isSafeInteger(n) && Math.floor(n / 2 ** 40) === LIGHTER_TAG;
+    }
+  }
+}
+
+/** The exchange's account, as the journal names it too. */
+export const accountKey = (a: AccountRef): string => `${a.owner.toLowerCase()}${a.accountIndex ? `#${a.accountIndex}` : ''}`;
+
+export interface FillRow {
+  venue: Venue;
+  network: string;
+  account: string;
+  tid: string;
+  at: number;
+  notional: number;
+  fee: number;
+  taker: boolean;
+}
+
+/** The fills of tradoor's own orders, as sent. */
+export function fillRows(a: AccountRef, fills: Fill[]): FillRow[] {
+  return fills
+    .filter((f) => ours(a.venue, f.cloid))
+    .map((f) => ({ venue: a.venue, network: a.network, account: accountKey(a), tid: f.xid ?? String(f.tid), at: f.time, notional: Math.abs(f.price * f.size), fee: f.fee, taker: f.crossed }));
+}
+
+/** An account, as sent. */
+export interface AccountRow {
+  venue: Venue;
+  network: string;
+  account: string;
+}
+export const accountRow = (a: AccountRef): AccountRow => ({ venue: a.venue, network: a.network, account: accountKey(a) });
+
+/** Of the accounts this browser had, those it has no more. */
+export function takenOut(had: Iterable<AccountRow>, now: AccountRow[]): AccountRow[] {
+  const there = new Set(now.map((r) => JSON.stringify(r)));
+  return [...had].filter((r) => !there.has(JSON.stringify(r)));
+}

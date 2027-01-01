@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! HTX spot, named `btcusdt`, and USDT perpetuals, named `BTC-USDT`. Both are
 //! `BTCUSDT` here.
 
@@ -80,6 +83,81 @@ pub fn parse_perps(contracts: &str, tickers: Option<&str>) -> Result<Vec<Product
     Ok(unique(list))
 }
 
+
+// ---------------------------------------------------------------- trades
+
+pub use trades::TRADES;
+
+/// Its public trade stream (see feed): addresses, frames, and the trade read from one.
+mod trades {
+    use serde_json::Value;
+
+    use serde_json::json;
+
+    use crate::feed::{millis, no_ping, num, Print, TradeFeed};
+    use crate::Venue;
+
+    /// Every frame gzipped, and a ping every few seconds that must be answered.
+    pub const TRADES: TradeFeed = TradeFeed { urls, subscribe, ping: no_ping, reply, gzipped: true, most_symbols: usize::MAX, read };
+
+    fn urls(venue: Venue) -> &'static [&'static str] {
+        if venue == Venue::HtxPerp { &["wss://api.hbdm.com/linear-swap-ws"] } else { &["wss://api.huobi.pro/ws"] }
+    }
+
+    fn subscribe(_: Venue, symbols: &[String]) -> Vec<String> {
+        symbols.iter().map(|s| format!("{{\"sub\":\"market.{s}.trade.detail\",\"id\":\"{s}\"}}")).collect()
+    }
+
+    /// HTX pings, and closes a socket that does not answer.
+    fn reply(_: Venue, text: &str) -> Option<String> {
+        if !text.starts_with("{\"ping\"") {
+            return None;
+        }
+        let frame: Value = serde_json::from_str(text).ok()?;
+        Some(json!({ "pong": frame.get("ping")? }).to_string())
+    }
+
+    fn read<'a>(_: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>) {
+        let Some(symbol) = frame["ch"].as_str().and_then(|c| c.strip_prefix("market.")).and_then(|c| c.strip_suffix(".trade.detail")) else { return };
+        let Some(rows) = frame["tick"]["data"].as_array() else { return };
+        for r in rows {
+            let (Some(price), Some(qty)) = (num(&r["price"]), num(&r["amount"])) else { continue };
+            into.push(Print { symbol, price, qty, buy: r["direction"] == "buy", at: millis(&r["ts"]) });
+        }
+    }
+}
+
+// ---------------------------------------------------------- liquidations
+
+pub use liquidations::LIQUIDATIONS;
+
+/// Its public liquidation stream (see feed). Gzipped frames on the notification socket.
+mod liquidations {
+    use serde_json::{json, Value};
+
+    use crate::feed::{Hit, Lookup, LiquidationFeed, secs, number, int, value, hit, coin_of};
+
+    pub const LIQUIDATIONS: LiquidationFeed = LiquidationFeed { reply, silence: secs(60), gzip: true, twice: true, ..LiquidationFeed::new("htx-perp", "wss://api.hbdm.com/linear-swap-notification", subscribe, parse) };
+
+    fn subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
+        tickers.iter().map(|t| json!({ "op": "sub", "topic": format!("public.{}-USDT.liquidation_orders", coin_of(t)) }).to_string()).collect()
+    }
+
+    /// HTX pings with `{"op":"ping","ts":…}` and closes a socket that does not answer.
+    fn reply(text: &str) -> Option<String> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        (v["op"] == "ping").then(|| json!({ "op": "pong", "ts": v["ts"] }).to_string())
+    }
+
+    /// HTX's liquidation notification: `amount` in coins, a `sell` closes a long. Each
+    /// one comes twice, as `Pairs` says, and nothing in the message tells which is which.
+    pub fn parse(text: &str, _: &Lookup) -> Vec<Hit> {
+        let v = value(text);
+        let Some(coin) = v["topic"].as_str().and_then(|t| t.strip_prefix("public.")).and_then(|t| t.strip_suffix("-USDT.liquidation_orders")) else { return Vec::new() };
+        v["data"].as_array().into_iter().flatten().filter_map(|d| hit("htx-perp", coin, int(&d["created_at"]), number(&d["price"]), number(&d["amount"]), d["direction"] == "sell")).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,4 +186,56 @@ mod tests {
         assert_eq!(p.iter().map(|p| p.market.as_str()).collect::<Vec<_>>(), ["htx-perp:BTCUSDT"]);
         assert_eq!((p[0].native.as_deref(), p[0].price_decimals, p[0].quote_volume_24h, p[0].change_pct), (Some("BTC-USDT"), Some(1), Some(661726768.13), Some(1.0)));
     }
+}
+
+
+// ---------------------------------------------------------------- candles
+
+/// Bars one candle request returns at most.
+pub const MAX_CANDLES: u32 = 2000;
+/// The earliest time a perpetual's candle window may reach: 2018-01-01.
+const FIRST: i64 = 1_514_764_800_000;
+
+/// A perpetual's bars (`BTC-USDT`) opening in `[from, to]`. Its days open at
+/// midnight in Beijing, off tradoor's UTC days: those are rolled up instead.
+pub fn klines_url(contract: &str, interval: tradoor_core::Interval, from: i64, to: i64) -> Option<String> {
+    use tradoor_core::Interval as I;
+    let period = match interval {
+        I::M1 => "1min",
+        I::M5 => "5min",
+        I::M15 => "15min",
+        I::M30 => "30min",
+        I::H1 => "60min",
+        I::H4 => "4hour",
+        _ => return None,
+    };
+    // A window reaching before 2018 is refused outright, though nothing traded then.
+    let (from, to) = (from.max(FIRST), to.max(FIRST));
+    Some(format!("https://api.hbdm.com/linear-swap-ex/market/history/kline?contract_code={contract}&period={period}&from={}&to={}", from.div_euclid(1000), to.div_euclid(1000)))
+}
+
+/// A spot market's (`btcusdt`) latest 2,000 bars: HTX spot serves no older
+/// ones and takes no window, so every page is its latest.
+pub fn spot_klines_url(symbol: &str, interval: tradoor_core::Interval) -> Option<String> {
+    use tradoor_core::Interval as I;
+    let period = match interval {
+        I::M1 => "1min",
+        I::M5 => "5min",
+        I::M15 => "15min",
+        I::M30 => "30min",
+        I::H1 => "60min",
+        I::H4 => "4hour",
+        _ => return None,
+    };
+    Some(format!("https://api.huobi.pro/market/history/kline?symbol={symbol}&period={period}&size={MAX_CANDLES}"))
+}
+
+/// `{status, data: [{id s, open, close, high, low, amount (coins), vol}]}`, spot and perpetuals alike.
+pub fn parse_klines(body: &str) -> Result<Vec<crate::OwnedKline>, VenueError> {
+    use crate::kline::{bar, coins, int, read_rows, refused};
+    let v: Value = serde_json::from_str(body)?;
+    if v["status"].as_str() != Some("ok") {
+        return Err(refused(v["err-msg"].as_str().unwrap_or("HTX refused the candle request")));
+    }
+    read_rows(v["data"].as_array(), "htx candles", |k| bar(int(&k["id"])? * 1000, &k["open"], &k["high"], &k["low"], &k["close"], coins(&k["amount"])))
 }

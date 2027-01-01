@@ -1,10 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Keyboard and mouse: every shortcut, by section, with a search. Keys show as
  * keycaps (`Ctrl` `S`), alternatives with "or", and what is done with the mouse
  * as a dashed pill of its own, so a key and a click never look alike.
  */
 import { createMemo, createSignal, For, Show } from 'solid-js';
-import { tl } from '../lib/i18n';
+import { tl, tlx } from '../lib/i18n';
+import { capsOf, keyFor } from '../lib/keys';
+import { tradeOn } from '../trade/present';
+import { Dialog } from './Dialog';
 import './help.css';
 
 /** A row: what it does, and how — key combos (any of them), or something done with the mouse. */
@@ -14,21 +20,29 @@ interface Row {
   mouse?: string;
   /** Keys one after another on one modifier: Alt and T, H, J or R. */
   letters?: { mod: string; list: string[] };
+  /** What it is in lib/keys, whose keys the reader can change: shown as they are now. */
+  acts?: string[];
 }
 
 const k = (...combos: string[]): string[][] => combos.map((c) => c.split(' '));
 
-const SECTIONS: { id: string; title: string; rows: Row[] }[] = [
+const SECTIONS: { id: string; title: string; rows: Row[]; trading?: boolean }[] = [
   {
     id: 'workspace',
     title: 'Workspace',
     rows: [
       { what: 'Commands', keys: k('/', 'Ctrl K') },
       { what: 'This help', keys: k('?') },
+      { what: 'Change a shortcut', mouse: 'Settings → Shortcuts' },
       { what: 'Save the workspace now (it also saves itself)', keys: k('Ctrl S') },
+      { what: 'Desktop 1 to 10: a layout and colours each, only the one on screen running', keys: k('Alt 1…9', 'Alt 0') },
+      { what: 'Rename a desktop, or close it', mouse: 'double-click or right-click its number' },
       { what: 'Dock a panel: to the centre or an edge of a group', mouse: 'drag a tab' },
       { what: 'Link panels so they share one market', mouse: 'link icon on a tab' },
       { what: 'Close a panel', mouse: 'middle-click its tab' },
+      { what: 'Collapse a panel to the dock at the edge, or put it back', mouse: 'drag its tab to the edge' },
+      { what: 'Look at a docked panel, or keep it out', mouse: 'point at it, or click it' },
+      { what: 'Change a docked panel’s icon, or the side the dock is on', mouse: 'right-click the dock' },
     ],
   },
   {
@@ -38,8 +52,14 @@ const SECTIONS: { id: string; title: string; rows: Row[] }[] = [
       { what: 'Search for a symbol', keys: k('a–z') },
       { what: 'Shorter or longer timeframe', keys: k('←', '→') },
       { what: 'Previous or next market in the watchlist, or the Signal list', keys: k('↑', '↓') },
-      { what: 'This chart alone over the layout, and back', keys: k('Alt ↵') },
+      { what: 'This chart alone over the layout, and back', acts: ['alone'] },
+      { what: 'Reset the chart view', acts: ['reset'] },
+      { what: 'Price scale upside down, and back', acts: ['invert'] },
       { what: 'Zoom time', mouse: 'wheel' },
+      { what: 'Pan time sideways', mouse: 'Ctrl + wheel' },
+      { what: 'Zoom the chart about the pointer, time and price together, as a picture: candles keep their shape', mouse: 'Alt + wheel' },
+      { what: 'Zoom time on every chart at once', mouse: 'Alt + Shift + wheel' },
+      { what: 'Back to your default zoom and offset (set in the chart menu)', mouse: 'double-click the time axis' },
       { what: 'Pan time; up or down moves the price', mouse: 'drag' },
       { what: 'Scale the price', mouse: 'wheel or drag the price axis' },
       { what: 'Auto scale that pane again', mouse: 'double-click the price axis' },
@@ -51,10 +71,12 @@ const SECTIONS: { id: string; title: string; rows: Row[] }[] = [
     id: 'drawing',
     title: 'Drawing',
     rows: [
-      { what: 'Trendline, horizontal level, ray, zone', letters: { mod: 'Alt', list: ['T', 'H', 'J', 'R'] } },
-      { what: 'Parallel channel, fib, note, measure', letters: { mod: 'Alt', list: ['C', 'F', 'N', 'M'] } },
-      { what: 'Long, short, brush, path', letters: { mod: 'Alt', list: ['L', 'S', 'B', 'P'] } },
-      { what: 'Magnet: off, weak, strong', keys: k('Alt G') },
+      { what: 'Trendline, horizontal level, ray, cross', acts: ['trendline', 'horizontal', 'ray', 'cross'] },
+      { what: 'Parallel channel, fib, note, measure', acts: ['channel', 'fib', 'text', 'measure'] },
+      { what: 'Long, short, brush, path', acts: ['long', 'short', 'brush', 'path'] },
+      { what: 'Hide or show the drawing tools', acts: ['rail'] },
+      { what: 'Drawing tools on the left or the right', mouse: 'right-click them' },
+      { what: 'Magnet: off, weak, strong', acts: ['magnet'] },
       { what: 'Hold for a weak magnet while drawing, when it is off', keys: k('Ctrl') },
       { what: 'Keep a line level while drawing or dragging it', keys: k('Shift') },
       { what: 'Undo the last drawing change', keys: k('Ctrl Z') },
@@ -64,7 +86,9 @@ const SECTIONS: { id: string; title: string; rows: Row[] }[] = [
       { what: 'Finish a path', keys: k('Enter') },
       { what: 'Finish a path', mouse: 'double-click' },
       { what: 'A drawing’s settings: style, text, coordinates, visibility', mouse: 'double-click it' },
-      { what: 'Copy a 4K picture of the chart (with Shift: save the file)', keys: k('Alt K') },
+      { what: 'Copy a 4K picture of the chart', acts: ['picture'] },
+      { what: 'Save a 4K picture of the chart', acts: ['pictureSave'] },
+      { what: 'Copy a link to a picture of the chart', acts: ['pictureLink'] },
     ],
   },
   {
@@ -85,6 +109,7 @@ const SECTIONS: { id: string; title: string; rows: Row[] }[] = [
       { what: 'Move a row; a section moves with its markets', mouse: 'drag a row' },
       { what: 'Fold a section shut or open', mouse: 'click it' },
       { what: 'Rename a section', mouse: 'double-click it' },
+      { what: 'Choose the columns', mouse: 'right-click the header' },
     ],
   },
   {
@@ -98,7 +123,41 @@ const SECTIONS: { id: string; title: string; rows: Row[] }[] = [
       { what: 'Close', keys: k('Esc') },
     ],
   },
+  {
+    id: 'trading',
+    title: 'Trading',
+    rows: [
+      { what: 'Buy at that price, or sell', mouse: 'click a bid or an ask' },
+      { what: 'Cancel your order', mouse: 'click it' },
+      { what: 'Move your order', mouse: 'drag it to another row' },
+      { what: 'The position’s stop at that price', mouse: 'Shift-click a row' },
+      { what: 'The position’s take profit at that price', mouse: 'Ctrl-click a row' },
+    ],
+  },
+  {
+    id: 'commands',
+    title: 'Trading commands',
+    trading: true,
+    rows: [
+      { what: 'At the market; $500 or 25% for a size in money or a share', mouse: 'buy 0.01 btc' },
+      { what: 'A post-only limit at the middle of the book', mouse: 'sell $500 eth @mid post' },
+      { what: 'With a take profit and a stop from its price', mouse: 'long 25% @-0.5% tp 2% sl 1%' },
+      { what: 'Close, cancel, reverse; one coin or all', mouse: 'close btc 50% · cancel all' },
+      { what: 'Chase, TWAP, scale, swarm', mouse: 'chase buy $1000 aggr to 0.5%' },
+      { what: 'Another account, by its name', mouse: '… on main' },
+      { what: 'Name a line, a value, or put it on a key', mouse: 'alias · let · bind alt+b =' },
+    ],
+  },
 ];
+
+/** A row whose keys can be changed, with the ones it has now: letters on one modifier together, any others side by side. */
+function current(row: Row): Row {
+  if (!row.acts) return row;
+  const combos = row.acts.map((a) => capsOf(keyFor(a))).filter((c) => c.length);
+  const mod = combos[0]?.[0] ?? '';
+  if (combos.length > 1 && combos.every((c) => c.length === 2 && c[0] === mod)) return { ...row, letters: { mod, list: combos.map((c) => c[1]!) } };
+  return combos.length ? { ...row, keys: combos } : { ...row, mouse: 'Settings → Shortcuts' };
+}
 
 function Keys(props: { row: Row }) {
   return (
@@ -143,11 +202,14 @@ function Keys(props: { row: Row }) {
 export function Help(props: { onClose(): void }) {
   const [query, setQuery] = createSignal('');
   const [section, setSection] = createSignal('all');
+  const sections = () => SECTIONS.filter((s) => !s.trading || tradeOn());
   const shown = createMemo(() => {
     const words = query().trim().toLowerCase().split(/\s+/).filter(Boolean);
     // A search finds a row by its words in English and in the page's language.
     const text = (s: string | undefined) => (s ? `${s} ${tl(s)}` : '');
-    return SECTIONS.filter((s) => section() === 'all' || s.id === section())
+    return sections()
+      .map((s) => ({ ...s, rows: s.rows.map(current) }))
+      .filter((s) => section() === 'all' || s.id === section())
       .map((s) => ({
         ...s,
         rows: words.length ? s.rows.filter((r) => words.every((w) => `${text(s.title)} ${text(r.what)} ${text(r.mouse)} ${(r.keys ?? []).flat().join(' ')} ${r.letters ? r.letters.mod + r.letters.list.join('') : ''}`.toLowerCase().includes(w))) : s.rows,
@@ -156,66 +218,90 @@ export function Help(props: { onClose(): void }) {
   });
   let input!: HTMLInputElement;
   return (
-    <div class="backdrop" onPointerDown={() => props.onClose()}>
-      <div
-        class="dialog hk"
-        tabIndex={-1}
-        ref={() => queueMicrotask(() => input.focus())}
-        onPointerDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape' || (e.key === '?' && e.target !== input)) {
-            e.stopPropagation();
-            props.onClose();
-          }
-        }}
-      >
-        <header>
-          <span class="title caps">{tl('Keyboard & mouse')}</span>
-          <input ref={input} class="q" placeholder={tl('Find a shortcut: undo, magnet, alert…')} value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
-          <button class="x" onClick={() => props.onClose()}>
-            {tl('esc ✕')}
-          </button>
-        </header>
-        <nav class="hk-sections" aria-label={tl('Sections')}>
-          <button classList={{ on: section() === 'all' }} onClick={() => setSection('all')}>
-            {tl('All')}
-          </button>
-          <For each={SECTIONS}>
+    <Dialog
+      class="hk"
+      title={tl('Keyboard & mouse')}
+      head={<input ref={input} class="q" placeholder={tl('Find a shortcut: undo, magnet, alert…')} value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />}
+      focus={() => input}
+      onKey={(e) => {
+        if (e.key !== '?' || e.target === input) return;
+        e.stopPropagation();
+        props.onClose();
+      }}
+      onClose={() => props.onClose()}
+    >
+      <nav class="hk-sections" aria-label={tl('Sections')}>
+        <button classList={{ on: section() === 'all' }} onClick={() => setSection('all')}>
+          {tl('All')}
+        </button>
+        <For each={sections()}>
+          {(s) => (
+            <button classList={{ on: section() === s.id }} onClick={() => setSection(s.id)}>
+              {tl(s.title)}
+            </button>
+          )}
+        </For>
+      </nav>
+      <div class="hk-body">
+        <div class="hk-cols">
+          <For each={shown()} fallback={<p class="empty">{tl('Nothing matches “')}{query()}”</p>}>
             {(s) => (
-              <button classList={{ on: section() === s.id }} onClick={() => setSection(s.id)}>
-                {tl(s.title)}
-              </button>
+              <section class="hk-section">
+                <h3>{tl(s.title)}</h3>
+                <For each={s.rows}>
+                  {(r) => (
+                    <div class="hk-row">
+                      <span class="hk-what">{r.what === 'Open' ? tlx('help', 'Open') : tl(r.what)}</span>
+                      <Keys row={r} />
+                    </div>
+                  )}
+                </For>
+              </section>
             )}
           </For>
-        </nav>
-        <div class="hk-body">
-          <div class="hk-cols">
-            <For each={shown()} fallback={<p class="empty">{tl('Nothing matches “')}{query()}”</p>}>
-              {(s) => (
-                <section class="hk-section">
-                  <h3>{tl(s.title)}</h3>
-                  <For each={s.rows}>
-                    {(r) => (
-                      <div class="hk-row">
-                        <span class="hk-what">{tl(r.what)}</span>
-                        <Keys row={r} />
-                      </div>
-                    )}
-                  </For>
-                </section>
-              )}
-            </For>
-          </div>
         </div>
-        <footer>
-          <span>
-            <kbd class="hk-cap">{tl('key')}</kbd> {tl('on the keyboard')} · <span class="hk-mouse">{tl('mouse')}</span> {tl('with the pointer')}
-          </span>
-          <span>
-            <kbd class="hk-cap">?</kbd> {tl('opens this anywhere')}
-          </span>
-        </footer>
+        {/* The same words as the README's Disclaimer, shortened. */}
+        <Show when={!query().trim()}>
+          <section class="hk-note">
+            <h3>{tl('Disclaimer')}</h3>
+            <p>{tl('tradoor terminal is software: a tool that charts market data and works out technical studies from it. It is not a financial adviser, a broker or an exchange, and it never holds your money. Nothing it shows — charts, indicators, signals, alerts, backtests or shared scripts — is advice to buy or sell.')}</p>
+            <p>{tl('Market data comes from the exchanges and can be late, incomplete or wrong. Trading, above all with leverage, can lose all you put in. Every trade is your own decision and your own risk: tradoor terminal and its authors are not liable for any loss.')}</p>
+            <h3>{tl('Data')}</h3>
+            <p>
+              {tl('Hyperliquid minute bars from before December 2026:')}{' '}
+              <a href="https://huggingface.co/datasets/Hydromancer/hyperliquid-reservoir" target="_blank" rel="noopener">
+                Hydromancer Reservoir
+              </a>
+              , CC BY 4.0.
+            </p>
+            {/* The legal notice LICENSING.md asks every version to keep: in English everywhere, as the license is. */}
+            <h3>{tl('License')}</h3>
+            <p lang="en">
+              Tradoor Terminal © 2026 rsalianto,{' '}
+              <a href="https://github.com/tradoor-terminal/tradoor" target="_blank" rel="noopener">
+                github.com/tradoor-terminal/tradoor
+              </a>
+              . Free software under the{' '}
+              <a href="https://github.com/tradoor-terminal/tradoor/blob/main/LICENSE" target="_blank" rel="noopener">
+                AGPL-3.0
+              </a>
+              , with no warranty: you may share and change it{' '}
+              <a href="https://github.com/tradoor-terminal/tradoor/blob/main/LICENSING.md" target="_blank" rel="noopener">
+                under its terms
+              </a>
+              .
+            </p>
+          </section>
+        </Show>
       </div>
-    </div>
+      <footer>
+        <span>
+          <kbd class="hk-cap">{tl('key')}</kbd> {tl('on the keyboard')} · <span class="hk-mouse">{tl('mouse')}</span> {tl('with the pointer')}
+        </span>
+        <span>
+          <kbd class="hk-cap">?</kbd> {tl('opens this anywhere')}
+        </span>
+      </footer>
+    </Dialog>
   );
 }

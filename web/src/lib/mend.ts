@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A script pasted from an AI chat, mended: its line breaks put back where the
  * copy lost them (lib/frost-repair), then Pine Script's leftovers written as

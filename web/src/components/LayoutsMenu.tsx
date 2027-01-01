@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Layouts: the recommended ones to start from, the reader's own saved by name
  * (an account's, so they follow it to every device), and a layout as a JSON
@@ -17,7 +20,7 @@ import { toast } from '../lib/toasts';
 import { validate, type WorkspaceDoc } from '../workspace/model';
 import { applyLayout, keepWatchlists, LAYOUTS, watchlists } from '../workspace/presets';
 import { doc, update } from '../workspace/store';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
 
 /** What a layout file or a saved layout brings: all of it but when it was saved — and the watchlists, which stay the reader's. */
 function take(next: WorkspaceDoc): void {
@@ -37,33 +40,35 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
 
   const pick = (id: string) => {
     const preset = LAYOUTS.find((l) => l.id === id)!;
-    if (!confirm(`Lay the workspace out as ${preset.name}? The layout in use is replaced; save it first to keep it.`)) return;
+    if (!confirm(tlf('Lay the workspace out as {0}? The layout in use is replaced; save it first to keep it.', tl(preset.name)))) return;
     update((d) => applyLayout(d, preset));
     done();
   };
 
   const open = async (id: string, name: string) => {
-    if (!confirm(`Open ${name}? The layout in use is replaced; save it first to keep it.`)) return;
+    if (!confirm(tlf('Open {0}? The layout in use is replaced; save it first to keep it.', name))) return;
     try {
       const next = validate((await api.workspace(id)).doc);
       if (!next) throw new Error('it is not a layout this version reads');
       take(next);
       done();
     } catch (e) {
-      toast({ tone: 'warn', title: `${name} not opened`, body: errorText(e) });
+      toast({ tone: 'warn', title: tlf('{0} not opened', name), body: errorText(e) });
     }
   };
 
   const save = async () => {
-    const name = prompt('Save this layout as', doc.name)?.trim();
+    const name = prompt(tl('Save this layout as'), doc.name)?.trim();
     if (!name) return;
     const same = saved()?.layouts.find((l) => l.name === name);
-    if (same && !confirm(`Save over ${name}?`)) return;
+    if (same && !confirm(tlf('Save over {0}?', name))) return;
     try {
       update((d) => void (d.name = name));
       const id = same?.id ?? `l-${slug(name).slice(0, 40)}-${Math.random().toString(36).slice(2, 7)}`;
-      await api.saveWorkspace(id, { name, doc: JSON.parse(JSON.stringify(doc)), version: same?.version ?? 0 });
-      toast({ tone: 'info', title: `Saved ${name}`, body: 'Open it again from Layouts, on any device you sign in on.' });
+      // A saved layout is the desktop on screen, not the others behind it.
+      const { desktops: _list, desktopsAt: _at, ...one } = JSON.parse(JSON.stringify(doc));
+      await api.saveWorkspace(id, { name, doc: one, version: same?.version ?? 0 });
+      toast({ tone: 'info', title: tlf('Saved {0}', name), body: 'Open it again from Layouts, on any device you sign in on.' });
       void refetch();
     } catch (e) {
       toast({ tone: 'warn', title: 'Layout not saved', body: errorText(e) });
@@ -71,12 +76,12 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
   };
 
   const remove = async (id: string, name: string) => {
-    if (!confirm(`Delete ${name}? The layout in use stays as it is.`)) return;
+    if (!confirm(tlf('Delete {0}? The layout in use stays as it is.', name))) return;
     try {
       await api.deleteLayout(id);
       void refetch();
     } catch (e) {
-      toast({ tone: 'warn', title: `${name} not deleted`, body: errorText(e) });
+      toast({ tone: 'warn', title: tlf('{0} not deleted', name), body: errorText(e) });
     }
   };
 
@@ -99,10 +104,10 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
         next = null;
       }
       if (!next) {
-        toast({ tone: 'warn', title: `${file.name} is not a tradoor layout`, body: 'Export one from Layouts to see what a layout file holds.' });
+        toast({ tone: 'warn', title: tlf('{0} is not a tradoor layout', file.name), body: 'Export one from Layouts to see what a layout file holds.' });
         return;
       }
-      if (!confirm(`Open ${next.name} from ${file.name}? The layout in use is replaced; save it first to keep it.`)) return;
+      if (!confirm(tlf('Open {0} from {1}? The layout in use is replaced; save it first to keep it.', next.name, file.name))) return;
       take(next);
       done();
     });
@@ -115,7 +120,7 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
       <For each={LAYOUTS}>
         {(l) => (
           <button class="lo-row" onClick={() => pick(l.id)}>
-            <span class="lo-name">{l.name}</span>
+            <span class="lo-name">{tl(l.name)}</span>
             <span class="lo-note">{tl(l.note)}</span>
           </button>
         )}
@@ -130,14 +135,14 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
           </button>
         }
       >
-        <For each={saved()?.layouts ?? []} fallback={<div class="lo-empty">{saved.loading ? 'Loading…' : 'None yet: save the one in use below.'}</div>}>
+        <For each={saved()?.layouts ?? []} fallback={<div class="lo-empty">{saved.loading ? tl('Loading…') : tl('None yet: save the one in use below.')}</div>}>
           {(l) => (
             <div class="lo-saved">
               <button class="lo-row" onClick={() => void open(l.id, l.name)}>
                 <span class="lo-name">{l.name}</span>
                 <span class="lo-note">{tl('saved')} {formatDateTime(l.updatedAt).slice(0, 16)}</span>
               </button>
-              <button class="x" aria-label={`Delete ${l.name}`} data-tip={`Delete ${l.name}`} onClick={() => void remove(l.id, l.name)}>
+              <button class="x" aria-label={tlf('Delete {0}', l.name)} data-tip={tlf('Delete {0}', l.name)} onClick={() => void remove(l.id, l.name)}>
                 <Icon name="close" size={10} stroke={2.4} />
               </button>
             </div>

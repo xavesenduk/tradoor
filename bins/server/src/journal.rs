@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! The trading journal. Every long or short position drawn on a chart is a
 //! trade here — the drawing's entry, stop and target, and the coins its size
 //! settings buy — kept in step as the drawing moves (`sync_drawing`, called by
@@ -27,7 +30,8 @@
 //! journal then follows it to any device it signs in on. One not signed in
 //! draws positions as before, and none is written down.
 
-use std::collections::HashMap;
+use tradoor_limits::Limited;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +62,10 @@ const TRADES_PER_ROUND: i64 = 500;
 const PAGES_PER_ROUND: usize = 10;
 /// Trades one browser keeps.
 const MAX_PER_OWNER: i64 = 50_000;
+/// What the fills of one account's synced trades may take together, as stored.
+const MAX_FILL_BYTES: i64 = 64 << 20;
+/// Weekly reviews one account may keep: ten years of them.
+const MAX_REVIEWS: i64 = 520;
 const MAX_TEXT: usize = 4_000;
 
 /// The figures a position's settings fall back on, as the chart draws them
@@ -215,16 +223,26 @@ struct Kept {
 impl Kept {
     /// The fills and exit that go with a plan at `entry` buying `qty`, or None
     /// where they stand. Closed or evened by hand, a moved trade is in at the
-    /// new entry and out where the hand said — evened, at the entry; any other
-    /// is the same trade at its new size.
+    /// new entry and out where the hand said — evened, at the entry; held open by
+    /// hand, all of it is in at the new entry; told step by step, its steps stay;
+    /// any other is the same trade at its new size.
     fn follow(&self, moved: bool, entry: f64, qty: f64, start_at: i64, now: i64) -> (Option<Value>, Option<f64>) {
+        let by = if self.qty > 0.0 { qty / self.qty } else { 1.0 };
+        // Told step by step, more put in or part taken out: those steps stay as told, from the new entry.
+        if moved && matches!(self.status.as_str(), "closed" | "open") && self.fills.iter().any(|f| f.leg.is_none() && matches!(f.kind.as_str(), "add" | "take" | "cut")) {
+            let steps = self.fills.iter().filter(|f| f.leg.is_none());
+            let fills: Vec<Fill> = steps.map(|f| Fill { price: if f.kind == "entry" { entry } else { f.price }, qty: f.qty * by, ..f.clone() }).collect();
+            return (serde_json::to_value(fills).ok(), None);
+        }
         if moved && matches!(self.status.as_str(), "closed" | "breakeven") {
             let out = if self.status == "breakeven" { entry } else { self.exit.unwrap_or(entry) };
             let fills = [Fill::new("entry", entry, qty, self.opened_at.unwrap_or(start_at), None), Fill::new("hand", out, qty, self.closed_at.unwrap_or(now), None)];
             return (serde_json::to_value(fills).ok(), Some(out));
         }
+        if moved && self.status == "open" && !self.fills.is_empty() {
+            return (serde_json::to_value([Fill::new("entry", entry, qty, self.opened_at.unwrap_or(start_at), None)]).ok(), None);
+        }
         if self.qty > 0.0 && qty != self.qty && !self.fills.is_empty() {
-            let by = qty / self.qty;
             let fills: Vec<Fill> = self.fills.iter().map(|f| Fill { qty: f.qty * by, ..f.clone() }).collect();
             return (serde_json::to_value(fills).ok(), None);
         }
@@ -238,7 +256,6 @@ impl Kept {
 /// between the stop and the target but the entry.
 pub fn legs_of(style: &Map<String, Value>, entry: f64, stop: f64, target: f64) -> Vec<Leg> {
     let Some(raw) = style.get("legs").and_then(Value::as_str) else { return Vec::new() };
-    let between = |p: f64, a: f64, b: f64| p > a.min(b) && p < a.max(b);
     raw.split('|')
         .filter_map(|part| {
             let mut f = part.split(',').map(str::trim);
@@ -250,15 +267,34 @@ pub fn legs_of(style: &Map<String, Value>, entry: f64, stop: f64, target: f64) -
             };
             let price: f64 = f.next()?.parse().ok()?;
             let percent: f64 = f.next()?.parse().ok()?;
-            let fits = match kind {
-                LegKind::Take => between(price, entry, target),
-                LegKind::Cut => between(price, entry, stop),
-                LegKind::Add => between(price, stop, target) && price != entry,
-            };
-            (fits && percent > 0.0 && percent <= 1000.0).then_some(Leg { kind, price, share: percent / 100.0 })
+            let leg = Leg { kind, price, share: percent / 100.0 };
+            leg.fits(entry, stop, target).then_some(leg)
         })
         .take(MAX_LEGS)
         .collect()
+}
+
+impl Leg {
+    /// Whether a position's prices allow it, and it moves something: up to ten times its entry's size.
+    fn fits(&self, entry: f64, stop: f64, target: f64) -> bool {
+        let between = |a: f64, b: f64| self.price > a.min(b) && self.price < a.max(b);
+        let placed = match self.kind {
+            LegKind::Take => between(entry, target),
+            LegKind::Cut => between(entry, stop),
+            LegKind::Add => between(stop, target) && self.price != entry,
+        };
+        placed && self.share > 0.0 && self.share <= 10.0
+    }
+
+    /// As a drawing's settings write it: `t,0.18,50`.
+    fn written(&self) -> String {
+        let kind = match self.kind {
+            LegKind::Take => 't',
+            LegKind::Cut => 'c',
+            LegKind::Add => 'a',
+        };
+        format!("{kind},{},{}", self.price, (self.share * 1e8).round() / 1e6)
+    }
 }
 
 /// What a position loses when price runs to its stop, every add and cut on
@@ -277,6 +313,22 @@ pub fn worst_loss(side: Side, entry: f64, stop: f64, qty: f64, legs: &[Leg]) -> 
     }
     book.take(stop, book.held());
     -book.made(side.dir())
+}
+
+/// What a trade risks: its worst loss, or, more put in since by hand, what all of it loses at its stop. Without a
+/// stop, nothing it can be weighed by.
+fn risked(side: Side, entry: f64, stop: f64, qty: f64, legs: &[Leg], fills: &[Fill]) -> f64 {
+    if stop == entry {
+        return 0.0;
+    }
+    if !fills.iter().any(|f| f.kind == "add" && f.leg.is_none()) {
+        return worst_loss(side, entry, stop, qty, legs);
+    }
+    let mut book = Book::default();
+    fills.iter().filter(|f| f.into_position()).for_each(|f| book.put(f.price, f.qty));
+    legs.iter().filter(|l| l.kind == LegKind::Cut).for_each(|l| _ = book.take(l.price, l.share * qty));
+    book.take(stop, book.held());
+    (-book.made(side.dir())).max(0.0)
 }
 
 /// A position as drawn: from when price is weighed against it, its prices,
@@ -405,8 +457,8 @@ impl Trade {
     /// One minute of an open trade: the levels on the stop's side first,
     /// nearest the entry first — adds, cuts, then the stop — as the cautious
     /// reading, then those on the target's. A level not reached keeps those
-    /// past it waiting. Closed once nothing is held: a win on the target's
-    /// side, a loss on the stop's.
+    /// past it waiting. Closed once nothing is held: a win, a loss or even by
+    /// what all its fills made.
     fn step(&mut self, k: &Candle) {
         let mut book = Book::of(&self.fills);
         let filled: Vec<usize> = self.fills.iter().filter_map(|f| f.leg).collect();
@@ -436,7 +488,11 @@ impl Trade {
                 };
                 self.fills.push(Fill::new(kind, price, qty, k.open_time, leg));
                 if book.held() <= self.qty * 1e-9 {
-                    self.status = if end_kind == "target" { "win" } else { "loss" }.into();
+                    // How it went is what it made, whichever level closed it: half taken at the target's side
+                    // and the rest stopped can be a win, or even.
+                    let made = book.made(self.side.dir());
+                    let even = self.qty * self.entry * 1e-9;
+                    self.status = if made > even { "win" } else if made < -even { "loss" } else { "breakeven" }.into();
                     self.exit = book.average_exit();
                     self.closed_at = Some(k.open_time);
                     return;
@@ -459,15 +515,33 @@ fn pictures_a_trade(drawing: &Value) -> bool {
     !drawing["style"]["ofTrade"].is_null()
 }
 
+/// Set, in its own settings, to be a drawing and no more.
+fn kept_out(drawing: &Value) -> bool {
+    drawing["style"]["journal"] == json!(false)
+}
+
+/// A drawing set to be no trade gives up the one it had. That goes from the journal when nothing but the drawing made it:
+/// set to be one again, the same drawing makes the same trade. One written on, or closed by hand, stays, on its own.
+async fn let_go(client: &tokio_postgres::Client, owner: &str, drawing_id: i64) -> Result<(), tokio_postgres::Error> {
+    client
+        .execute("DELETE FROM journal_trade WHERE drawing_id = $1 AND owner = $2 AND auto AND source IS NULL AND strategy = '' AND notes = '' AND tags = '{}'", &[&drawing_id, &owner])
+        .await?;
+    client.execute("UPDATE journal_trade SET drawing_id = NULL, updated_at = $3 WHERE drawing_id = $1 AND owner = $2", &[&drawing_id, &owner, &now_ms()]).await?;
+    Ok(())
+}
+
 /// Keep the trade of a long or short drawing in step with it: made when the
 /// drawing is, its plan moved when the drawing moves — and then weighed
 /// against price again from the start. A drawing put back by an undo takes
-/// back the trade it had rather than starting another. Anything else, and a
-/// ratio chart's positions, are no trade.
+/// back the trade it had rather than starting another. Anything else, a ratio
+/// chart's positions, and one set to be kept out of the journal, are no trade.
 pub async fn sync_drawing(client: &tokio_postgres::Client, owner: &str, drawing: &Value) -> Result<(), tokio_postgres::Error> {
     let (Some(id), Some(market), Some(kind)) = (drawing["id"].as_i64(), drawing["market"].as_str(), drawing["kind"].as_str()) else { return Ok(()) };
     if Side::of(kind).is_none() || MarketRef::parse(market).is_none() || pictures_a_trade(drawing) {
         return Ok(());
+    }
+    if kept_out(drawing) {
+        return let_go(client, owner, id).await;
     }
     let points: Vec<Point> = drawing["points"].as_array().map_or_else(Vec::new, |a| {
         a.iter().filter_map(|p| Some(Point { time: p["time"].as_f64()?, price: p["price"].as_f64()? })).collect()
@@ -644,7 +718,7 @@ fn num(v: &Value) -> Option<f64> {
 }
 
 async fn text(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
-    let resp = http.get(url).send().await?;
+    let resp = http.get(url).send_limited().await?;
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {
@@ -687,7 +761,7 @@ async fn minute_page(http: &reqwest::Client, m: &MarketRef, native: &str, from: 
         }
         Exchange::Hyperliquid => {
             let body = json!({ "type": "candleSnapshot", "req": { "coin": native, "interval": "1m", "startTime": from, "endTime": (from + 5000 * MINUTE).min(until) } });
-            let resp = http.post(hyperliquid::INFO).header("content-type", "application/json").body(body.to_string()).send().await?;
+            let resp = http.post(hyperliquid::INFO).header("content-type", "application/json").body(body.to_string()).send_limited().await?;
             let status = resp.status();
             let text = resp.text().await?;
             if !status.is_success() {
@@ -721,7 +795,7 @@ async fn minute_page(http: &reqwest::Client, m: &MarketRef, native: &str, from: 
 // ---------------------------------------------------------------- the API
 
 const COLUMNS: &str =
-    "id, drawing_id, market, side, timeframe, start_at, entry, stop, target, risk, qty, status, opened_at, closed_at, exit, fees, auto, strategy, notes, created_at, updated_at, legs, fills, leverage";
+    "id, drawing_id, market, side, timeframe, start_at, entry, stop, target, risk, qty, status, opened_at, closed_at, exit, fees, auto, strategy, notes, created_at, updated_at, legs, fills, leverage, source, tags";
 
 fn row_json(r: &tokio_postgres::Row) -> Value {
     let market: String = r.get(2);
@@ -751,6 +825,9 @@ fn row_json(r: &tokio_postgres::Row) -> Value {
         "legs": r.get::<_, Value>(21),
         "fills": r.get::<_, Value>(22),
         "leverage": r.get::<_, f64>(23),
+        // Where a synced one came from, `venue:network`; the account in it is not sent back.
+        "synced": r.get::<_, Option<String>>(24).map(|s| s.split(':').take(2).collect::<Vec<_>>().join(":")),
+        "tags": r.get::<_, Vec<String>>(25),
     })
 }
 
@@ -810,38 +887,80 @@ fn short_text(b: &Map<String, Value>, key: &str) -> ApiResult<Option<String>> {
     }
 }
 
-/// `POST /api/journal` `{market, side, entry, stop, target, qty?, leverage?, startAt?,
-/// status?, exit?, closedAt?, strategy?, notes?, fees?}`: a trade added by
-/// hand. One already closed is the hand's to keep; one planned or open is
-/// price's to follow, where its market's minutes are read.
+/// Tags one trade may carry.
+const MAX_TAGS: usize = 16;
+
+/// How a trade was taken, by the page's ids: `plan`, `fomo`, `size`…
+fn tags_of(b: &Map<String, Value>) -> ApiResult<Option<Vec<String>>> {
+    let Some(v) = b.get("tags") else { return Ok(None) };
+    let bad = || ApiError::bad_request(format!("tags must be at most {MAX_TAGS} short words"));
+    let list = v.as_array().filter(|l| l.len() <= MAX_TAGS).ok_or_else(bad)?;
+    let mut out: Vec<String> = Vec::new();
+    for tag in list {
+        let tag = tag.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 40).ok_or_else(bad)?;
+        if !out.iter().any(|t| t == tag) {
+            out.push(tag.into());
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Whether a trade's prices stand as its side has them: a long's stop under its entry, its target over; a short's the
+/// other way. At the entry, there is none set.
+fn sound(side: Side, entry: f64, stop: f64, target: f64) -> bool {
+    let d = side.dir();
+    entry > 0.0 && stop > 0.0 && target > 0.0 && (entry - stop) * d >= 0.0 && (target - entry) * d >= 0.0
+}
+
+/// `POST /api/journal` `{market, side, entry, stop?, target?, qty?, leverage?, startAt?,
+/// status?, exit?, closedAt?, fills?, legs?, strategy?, notes?, tags?, fees?}`: a trade
+/// added by hand. One already closed is the hand's to keep; one planned or open is
+/// price's to follow, where its market's minutes are read and it has both a
+/// stop and a target to be followed to; else it stays open until the hand
+/// closes it. No stop or target given, it is kept at the entry: none. In at more
+/// than one price, or out in parts, `fills` tells each step (`by_hand`) and says how
+/// it stands; `legs` are the steps still planned.
 pub async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult<(StatusCode, Json<Value>)> {
     let owner = owner(&headers)?;
     let b = body.as_object().ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
     let market = b.get("market").and_then(Value::as_str).and_then(MarketRef::parse).ok_or_else(|| ApiError::bad_request("market must be venue:SYMBOL"))?.to_string();
     let side = b.get("side").and_then(Value::as_str).and_then(Side::of).ok_or_else(|| ApiError::bad_request("side must be long or short"))?;
-    let need = |key: &str| finite(b, key)?.filter(|v| *v > 0.0).ok_or_else(|| ApiError::bad_request(format!("{key} must be a positive number")));
-    let (entry, stop, target) = (need("entry")?, need("stop")?, need("target")?);
-    let sound = match side {
-        Side::Long => stop < entry && entry < target,
-        Side::Short => target < entry && entry < stop,
+    let hand = by_hand(b)?;
+    let first = hand.as_ref().map(|h| &h.fills[0]);
+    let entry = match first {
+        Some(f) => f.price,
+        None => finite(b, "entry")?.filter(|v| *v > 0.0).ok_or_else(|| ApiError::bad_request("entry must be a positive number"))?,
     };
-    if !sound {
+    let or_none = |key: &str| Ok::<f64, ApiError>(finite(b, key)?.filter(|v| *v > 0.0).unwrap_or(entry));
+    let (stop, target) = (or_none("stop")?, or_none("target")?);
+    if !sound(side, entry, stop, target) {
         return Err(ApiError::bad_request("a long's stop is under its entry and its target over; a short's the other way"));
     }
+    let legs = legs_told(b, entry, stop, target)?.unwrap_or_default();
+    // Price can only decide one that has both ends, on a market it is read on, and not what was told step by step.
+    let followed = hand.is_none() && stop != entry && target != entry && tracked(&market);
     let now = now_ms();
     let leverage = finite(b, "leverage")?.filter(|v| *v > 0.0).unwrap_or(DEFAULT_LEVERAGE);
-    let qty = finite(b, "qty")?.filter(|v| *v > 0.0).unwrap_or(DEFAULT_MARGIN * leverage / entry);
-    let start_at = finite(b, "startAt")?.map_or(now, |v| v as i64).div_euclid(MINUTE) * MINUTE;
-    let status = b.get("status").and_then(Value::as_str).unwrap_or("planned");
+    let qty = first.map(|f| f.qty).or(finite(b, "qty")?.filter(|v| *v > 0.0)).unwrap_or(DEFAULT_MARGIN * leverage / entry);
+    let start_at = first.map(|f| f.at).or(finite(b, "startAt")?.map(|v| v as i64)).unwrap_or(now).div_euclid(MINUTE) * MINUTE;
+    let status = match &hand {
+        Some(h) if h.closed.is_some() => "closed",
+        Some(_) => "open",
+        None => b.get("status").and_then(Value::as_str).unwrap_or("planned"),
+    };
     if !STATUSES.contains(&status) {
         return Err(ApiError::bad_request(format!("status is one of {}", STATUSES.join(", "))));
     }
-    let exit = finite(b, "exit")?;
+    let out = hand.as_ref().and_then(|h| h.closed);
+    let exit = out.map(|(price, _)| price).or(finite(b, "exit")?);
     let done = !matches!(status, "planned" | "open");
+    // Nothing for price to open it by or close it at: it is in from when it is said to be.
+    let status = if done || followed { status } else { "open" };
     if matches!(status, "win" | "loss" | "closed") && exit.is_none() {
         return Err(ApiError::bad_request("a closed trade needs its exit price"));
     }
-    let closed_at = finite(b, "closedAt")?.map(|v| v as i64).or(done.then_some(now));
+    let closed_at = out.map(|(_, at)| at).or(finite(b, "closedAt")?.map(|v| v as i64)).or(done.then_some(now));
+    let fills = hand.map(|h| h.fills).unwrap_or_default();
     let client = state.pool.get().await?;
     account_only(&client, &owner).await?;
     let held: i64 = client.query_one("SELECT count(*) FROM journal_trade WHERE owner = $1", &[&owner]).await?.get(0);
@@ -851,8 +970,8 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body
     let row = client
         .query_one(
             &format!(
-                "INSERT INTO journal_trade (owner, market, side, start_at, entry, stop, target, risk, qty, status, opened_at, closed_at, exit, fees, auto, checked_until, strategy, notes, created_at, updated_at, leverage)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $4, $16, $17, $18, $18, $19) RETURNING {COLUMNS}"
+                "INSERT INTO journal_trade (owner, market, side, start_at, entry, stop, target, risk, qty, status, opened_at, closed_at, exit, fees, auto, checked_until, strategy, notes, created_at, updated_at, leverage, tags, legs, fills)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $4, $16, $17, $18, $18, $19, $20, $21, $22) RETURNING {COLUMNS}"
             ),
             &[
                 &owner,
@@ -862,38 +981,449 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body
                 &entry,
                 &stop,
                 &target,
-                &(qty * (entry - stop).abs()),
+                &risked(side, entry, stop, qty, &legs, &fills),
                 &qty,
                 &status,
-                &(status != "planned").then_some(start_at),
+                &(status != "planned").then_some(fills.first().map_or(start_at, |f| f.at)),
                 &closed_at.filter(|_| done),
                 &exit.filter(|_| done),
                 &finite(b, "fees")?.unwrap_or(0.0),
-                &!done,
+                &(!done && followed),
                 &short_text(b, "strategy")?.unwrap_or_default(),
                 &short_text(b, "notes")?.unwrap_or_default(),
                 &now,
                 &leverage,
+                &tags_of(b)?.unwrap_or_default(),
+                &serde_json::to_value(&legs).unwrap_or_default(),
+                &serde_json::to_value(&fills).unwrap_or_default(),
             ],
         )
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "trade": row_json(&row) }))))
 }
 
-/// `PATCH /api/journal/{id}`: its strategy, notes or fees; its entry, stop or
-/// target; its size, `qty` at `leverage`; or its status by hand — `closed` at `exit` (and
-/// `closedAt`), `breakeven`, `cancelled` — which takes it out of price's
+/// Trades synced at most in one call: a trading account's history, in round trips.
+const MAX_SYNC: usize = 2_000;
+
+/// `POST /api/journal/sync` `{trades: [{source, was?, market, side, entry, qty, openedAt, exit?, closedAt?, fees?, leverage?, fills?, stop?, target?, opens?}]}`:
+/// a trading account's round trips, worked out in the browser from its fills,
+/// written once each by `source` and brought up to date on every call. Price
+/// does not decide them (`auto` off): what they made is what the exchange
+/// filled. An open one is open until a call closes it, and closed is closed:
+/// a laptop asleep since does not open again what the phone closed. Its notes
+/// and strategy are the reader's, and left as they are.
+///
+/// A trade opened on one device and closed on another is one (`Synced`): by
+/// `opens`, the exchange's ids of the fills that opened it, the same wherever
+/// they are read. `was` is what its account went by before its own number was
+/// known, its API key, of which each device may have another.
+pub async fn sync(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let owner = owner(&headers)?;
+    // For the order system's accounts (`may_trade`); trades synced before stay deletable (`delete_synced`).
+    if !crate::presence::may_trade(&state, &headers, None).await {
+        return Err(ApiError::forbidden("sign in to use the order system"));
+    }
+    let list = body.get("trades").and_then(Value::as_array).ok_or_else(|| ApiError::bad_request("trades must be a list"))?;
+    if list.len() > MAX_SYNC {
+        return Err(ApiError::bad_request(format!("at most {MAX_SYNC} trades a call")));
+    }
+    let mut client = state.pool.get().await?;
+    account_only(&client, &owner).await?;
+    let (written, left) = keep_synced(&mut client, &owner, list, MAX_PER_OWNER).await?;
+    Ok(Json(json!({ "synced": written, "left": left })))
+}
+
+/// How far apart one trade's opening may be told by two devices: an exchange gives a fill read back a time of its
+/// own, some ms from the one it pushed as it happened.
+const SAME_MS: i64 = 1_000;
+/// Ids of the fills that opened a trade, at most (trade/trips `OPENS`).
+const MAX_OPENS: usize = 40;
+
+/// A trade's `source` is its account and coin, then when it opened: `bitget:mainnet:1234567890:BTC:1766588400123`.
+fn source_parts(source: &str) -> Option<(&str, i64)> {
+    let (of, at) = source.rsplit_once(':')?;
+    Some((of, at.parse().ok()?))
+}
+
+/// A fill of a coin on an exchange, whichever account's it is: `bitget:mainnet`, the coin and the exchange's id of it.
+fn fill_key(source: &str, id: &str) -> Option<String> {
+    let (of, _) = source_parts(source)?;
+    let (who, coin) = of.rsplit_once(':')?;
+    let mut place = who.splitn(3, ':');
+    Some(format!("{}:{}:{coin}:{id}", place.next()?, place.next()?))
+}
+
+/// A synced trade as the journal holds it, or one that was taken out of it.
+#[derive(Clone, Default)]
+struct Held {
+    side: String,
+    closed_at: Option<i64>,
+    /// The exchange's ids of the fills that opened it; none on one written before they were kept.
+    opens: Vec<String>,
+    /// The reader wrote something on it: a strategy, notes, a tag.
+    written: bool,
+}
+
+/// One of a sync's trades, to look for among those held.
+struct Told<'a> {
+    source: &'a str,
+    /// What its account went by before its own number was known.
+    was: Option<&'a str>,
+    /// Empty where it is not to be weighed.
+    side: &'a str,
+    closed_at: Option<i64>,
+    opens: &'a [String],
+}
+
+impl Told<'_> {
+    /// The names its account's trades in this coin may go by.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        [Some(self.source), self.was].into_iter().flatten().filter_map(|s| Some(source_parts(s)?.0))
+    }
+}
+
+/// The synced trades an account's journal holds, to know one of them told by another device or under another key.
+struct Synced {
+    held: HashMap<String, Held>,
+    /// By account and coin, when each opened.
+    at: HashMap<String, BTreeSet<i64>>,
+    /// By each fill that opened one: whose it is.
+    by_fill: HashMap<String, Vec<String>>,
+    /// Those the call names itself: each is a trade of its own, however close to another it opened.
+    named: HashSet<String>,
+}
+
+impl Synced {
+    fn of(rows: impl Iterator<Item = (String, Held)>, named: HashSet<String>) -> Self {
+        let mut all = Self { held: HashMap::new(), at: HashMap::new(), by_fill: HashMap::new(), named };
+        rows.for_each(|(source, h)| all.put(source, h));
+        all
+    }
+
+    fn put(&mut self, source: String, h: Held) {
+        self.drop(&source);
+        if let Some((of, at)) = source_parts(&source) {
+            self.at.entry(of.to_string()).or_default().insert(at);
+        }
+        for key in h.opens.iter().filter_map(|id| fill_key(&source, id)) {
+            self.by_fill.entry(key).or_default().push(source.clone());
+        }
+        self.held.insert(source, h);
+    }
+
+    fn drop(&mut self, source: &str) {
+        let Some(h) = self.held.remove(source) else { return };
+        if let Some((of, at)) = source_parts(source)
+            && let Some(by) = self.at.get_mut(of)
+        {
+            by.remove(&at);
+        }
+        for key in h.opens.iter().filter_map(|id| fill_key(source, id)) {
+            if let Some(by) = self.by_fill.get_mut(&key) {
+                by.retain(|s| s != source);
+            }
+        }
+    }
+
+    /// Those of `of` that opened within a second of `at`.
+    fn near(&self, of: &str, at: i64) -> impl Iterator<Item = (String, i64)> {
+        self.at.get(of).into_iter().flat_map(move |by| by.range(at.saturating_sub(SAME_MS)..=at.saturating_add(SAME_MS))).map(move |t| (format!("{of}:{t}"), (t - at).abs()))
+    }
+
+    /// The others held that are the trade `t` under another name: every one that a fill of its opening opened; and, where
+    /// one of the two does not say its fills, the nearest of the same account that opened when it did.
+    fn twins(&self, t: &Told) -> Vec<String> {
+        let other = |name: &String| name != t.source && !self.named.contains(name);
+        let sided = |h: &Held| t.side.is_empty() || h.side.is_empty() || h.side == t.side;
+        let mut out: Vec<String> = Vec::new();
+        for name in t.opens.iter().filter_map(|id| self.by_fill.get(&fill_key(t.source, id)?)).flatten() {
+            if other(name) && !out.contains(name) && self.held.get(name).is_some_and(sided) {
+                out.push(name.clone());
+            }
+        }
+        let Some((_, at)) = source_parts(t.source) else { return out };
+        // One over before the other began is another trade, however close.
+        let apart = |h: &Held, opened: i64| h.closed_at.is_some_and(|c| c <= at) || t.closed_at.is_some_and(|c| c <= opened);
+        let alike = |name: &String| {
+            let opened = source_parts(name).map_or(at, |(_, o)| o);
+            self.held.get(name).is_some_and(|h| sided(h) && !apart(h, opened) && (h.opens.is_empty() || t.opens.is_empty()))
+        };
+        let near = t.names().flat_map(|of| self.near(of, at)).filter(|(name, _)| other(name) && !out.contains(name) && alike(name)).min_by_key(|(_, far)| *far);
+        out.extend(near.map(|(name, _)| name));
+        out
+    }
+
+    /// Those that never were, of the same account, that `t` shows up, now it is closed. None that the call tells of, or
+    /// that is written on.
+    ///
+    /// The other way: a device told a position was closed before the fill that closed it read that fill as a trade the
+    /// other way, from where `t` closed to where the next one opened; a real one the call, which knows every trade
+    /// since, would tell of. The same way: one still open that began while `t` was held. There is one long and one
+    /// short of a coin at most, so it was a piece of `t`, read before the rest had come.
+    fn never_were(&self, t: &Told, told: &[Told]) -> Vec<String> {
+        let (Some(closed), Some((_, opened))) = (t.closed_at, source_parts(t.source)) else { return Vec::new() };
+        let gone = |name: &String| self.held.get(name).is_some_and(|h| !h.written && !h.side.is_empty()) && !self.named.contains(name);
+        let real = |name: &String, h: &Held| {
+            let Some((n, at)) = source_parts(name) else { return true };
+            told.iter().any(|o| o.side == h.side && o.names().any(|of| of == n) && source_parts(o.source).is_some_and(|(_, a)| (a - at).abs() <= SAME_MS))
+        };
+        let turned = t.names().flat_map(|of| self.near(of, closed)).map(|(name, _)| name).filter(|name| self.held.get(name).is_some_and(|h| h.side != t.side && h.opens.is_empty() && !real(name, h)));
+        let within = t
+            .names()
+            .filter(|_| opened.saturating_add(SAME_MS) < closed)
+            .flat_map(|of| self.at.get(of).into_iter().flat_map(move |by| by.range(opened + SAME_MS + 1..closed)).map(move |at| format!("{of}:{at}")))
+            .filter(|name| self.held.get(name).is_some_and(|h| h.side == t.side && h.closed_at.is_none()));
+        turned.chain(within).filter(gone).collect()
+    }
+}
+
+/// The ids of the fills that opened a trade, as the page sent them.
+fn opens_of(b: &Map<String, Value>) -> ApiResult<Vec<String>> {
+    let Some(list) = b.get("opens").and_then(Value::as_array) else { return Ok(Vec::new()) };
+    if list.len() > MAX_OPENS {
+        return Err(ApiError::bad_request(format!("at most {MAX_OPENS} opening fills a trade")));
+    }
+    list.iter()
+        .map(|id| id.as_str().map(str::trim).filter(|id| !id.is_empty() && id.len() <= 100).map(str::to_string).ok_or_else(|| ApiError::bad_request("opens must be a list of fill ids")))
+        .collect()
+}
+
+/// The trades of a sync written down or brought up to date, and how many new
+/// ones there was no room for: an account keeps `most` at most, those taken out
+/// counted too, as each stays as a row that keeps it out.
+///
+/// One call at a time for each account: a laptop and a phone hear of a close
+/// in the same moment and both write it, and each reading the journal before
+/// the other had written left the trade in it twice.
+async fn keep_synced(client: &mut tokio_postgres::Client, owner: &str, list: &[Value], most: i64) -> ApiResult<(usize, usize)> {
+    let tx = client.transaction().await?;
+    tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('journal:' || $1, 0))", &[&owner]).await?;
+    let said = write_synced(&tx, owner, list, most).await;
+    // What came before a trade that could not be read is kept.
+    tx.commit().await?;
+    said
+}
+
+async fn write_synced(client: &tokio_postgres::Transaction<'_>, owner: &str, list: &[Value], most: i64) -> ApiResult<(usize, usize)> {
+    let now = now_ms();
+    let text = |t: &Value, key: &str| t.get(key).and_then(Value::as_str).map(|s| s.trim().to_string());
+    let named: HashSet<String> = list.iter().filter_map(|t| text(t, "source")).collect();
+    // The ones taken out of the journal stay out.
+    let skip = client.query("SELECT source, opens FROM journal_skip WHERE owner = $1", &[&owner]).await?;
+    let skipped = Synced::of(skip.iter().map(|r| (r.get(0), Held { opens: r.get(1), ..Held::default() })), named.clone());
+    let held = client.query_one("SELECT count(*), COALESCE(sum(pg_column_size(fills)), 0)::bigint FROM journal_trade WHERE owner = $1", &[&owner]).await?;
+    if held.get::<_, i64>(1) >= MAX_FILL_BYTES {
+        return Err(ApiError::bad_request("this journal holds as many fills as it may"));
+    }
+    let mut room = most - held.get::<_, i64>(0) - skip.len() as i64;
+    let rows = client.query("SELECT source, side, closed_at, opens, strategy <> '' OR notes <> '' OR tags <> '{}' FROM journal_trade WHERE owner = $1 AND source IS NOT NULL", &[&owner]).await?;
+    let mut kept = Synced::of(rows.iter().map(|r| (r.get(0), Held { side: r.get(1), closed_at: r.get(2), opens: r.get(3), written: r.get(4) })), named);
+    // An open trade's take profit and stop are the exchange's now, none at the entry; a closed one keeps
+    // the last it had. No R is read into a synced trade: its risk stays nothing.
+    let write = client
+        .prepare(
+            "INSERT INTO journal_trade (owner, source, market, side, start_at, entry, stop, target, risk, qty, status, opened_at, closed_at, exit, fees, auto, checked_until, created_at, updated_at, leverage, fills, opens)
+             VALUES ($1, $2, $3, $4, $5, $6, COALESCE($14::float8, $6), COALESCE($15::float8, $6), 0, $7, $8, $5, $9, $10, $11, FALSE, $5, $12, $12, $13, $16, $17)
+             ON CONFLICT (owner, source) WHERE source IS NOT NULL DO UPDATE SET
+               market = EXCLUDED.market, side = EXCLUDED.side, entry = EXCLUDED.entry,
+               stop = CASE WHEN EXCLUDED.status = 'open' THEN EXCLUDED.stop ELSE COALESCE(NULLIF(journal_trade.stop, journal_trade.entry), EXCLUDED.entry) END,
+               target = CASE WHEN EXCLUDED.status = 'open' THEN EXCLUDED.target ELSE COALESCE(NULLIF(journal_trade.target, journal_trade.entry), EXCLUDED.entry) END,
+               qty = EXCLUDED.qty, status = EXCLUDED.status, closed_at = EXCLUDED.closed_at, exit = EXCLUDED.exit, fees = EXCLUDED.fees,
+               leverage = EXCLUDED.leverage, fills = EXCLUDED.fills, updated_at = EXCLUDED.updated_at,
+               opens = CASE WHEN EXCLUDED.opens = '{}' THEN journal_trade.opens ELSE EXCLUDED.opens END
+             WHERE (journal_trade.status = 'open' OR EXCLUDED.status <> 'open')
+               AND ((journal_trade.status, journal_trade.qty, journal_trade.entry, journal_trade.exit, journal_trade.fees, journal_trade.fills)
+                   IS DISTINCT FROM (EXCLUDED.status, EXCLUDED.qty, EXCLUDED.entry, EXCLUDED.exit, EXCLUDED.fees, EXCLUDED.fills)
+                OR (EXCLUDED.opens <> '{}' AND journal_trade.opens <> EXCLUDED.opens)
+                OR (EXCLUDED.status = 'open' AND (journal_trade.stop, journal_trade.target) IS DISTINCT FROM (EXCLUDED.stop, EXCLUDED.target)))",
+        )
+        .await?;
+    let told: Vec<(String, Option<String>, String, Option<i64>)> =
+        list.iter().filter_map(|t| Some((text(t, "source")?, text(t, "was"), text(t, "side").unwrap_or_default(), t.get("closedAt").and_then(Value::as_f64).map(|v| v as i64)))).collect();
+    let told: Vec<Told> = told.iter().map(|(source, was, side, closed_at)| Told { source, was: was.as_deref(), side, closed_at: *closed_at, opens: &[] }).collect();
+    let (mut written, mut left) = (0, 0);
+    for t in list {
+        let b = t.as_object().ok_or_else(|| ApiError::bad_request("each trade must be a JSON object"))?;
+        let source = short_text(b, "source")?.filter(|s| !s.is_empty() && s.len() <= 200).ok_or_else(|| ApiError::bad_request("source is required"))?;
+        let was = short_text(b, "was")?;
+        let opens = opens_of(b)?;
+        let side = b.get("side").and_then(Value::as_str).and_then(Side::of).ok_or_else(|| ApiError::bad_request("side must be long or short"))?;
+        let closed_at = finite(b, "closedAt")?.map(|v| v as i64);
+        let this = Told { source: &source, was: was.as_deref(), side: side.id(), closed_at, opens: &opens };
+        // Under another name it stays out as well, unless it is here by this one: a double of it was what was taken out.
+        if skipped.held.contains_key(&source) || (!kept.held.contains_key(&source) && !skipped.twins(&this).is_empty()) {
+            continue;
+        }
+        // Told by another device, or under the key it went by before: the same trade, from now on by this name.
+        for old in kept.twins(&this) {
+            if kept.held.contains_key(&source) {
+                merge(client, owner, &source, &old).await?;
+                room += 1;
+            } else {
+                client.execute("UPDATE journal_trade SET source = $3 WHERE owner = $1 AND source = $2", &[&owner, &old, &source]).await?;
+                let was = kept.held.get(&old).cloned().unwrap_or_default();
+                kept.put(source.clone(), was);
+            }
+            kept.drop(&old);
+        }
+        for gone in kept.never_were(&this, &told) {
+            client.execute("DELETE FROM journal_trade WHERE owner = $1 AND source = $2", &[&owner, &gone]).await?;
+            kept.drop(&gone);
+            room += 1;
+        }
+        let fresh = !kept.held.contains_key(&source);
+        if fresh && room <= 0 {
+            left += 1;
+            continue;
+        }
+        let market = b.get("market").and_then(Value::as_str).and_then(MarketRef::parse).ok_or_else(|| ApiError::bad_request("market must be venue:SYMBOL"))?.to_string();
+        let need = |key: &str| finite(b, key)?.filter(|v| *v > 0.0).ok_or_else(|| ApiError::bad_request(format!("{key} must be a positive number")));
+        let (entry, qty) = (need("entry")?, need("qty")?);
+        let opened_at = finite(b, "openedAt")?.map(|v| v as i64).ok_or_else(|| ApiError::bad_request("openedAt is required"))?;
+        let exit = finite(b, "exit")?.filter(|v| *v > 0.0);
+        let fees = finite(b, "fees")?.unwrap_or(0.0).abs();
+        let leverage = finite(b, "leverage")?.filter(|v| *v > 0.0).unwrap_or(1.0);
+        // The take profit and stop set on the exchange while it is open; none sent, none set.
+        let stop = finite(b, "stop")?.filter(|v| *v > 0.0);
+        let target = finite(b, "target")?.filter(|v| *v > 0.0);
+        let fills = serde_json::to_value(fills_of(b.get("fills"))?).unwrap_or_else(|_| json!([]));
+        // Closed: a win or a loss by what the fills made, after fees; break-even at nothing either way.
+        let status = match (exit, closed_at) {
+            (Some(x), Some(_)) => {
+                let made = match side {
+                    Side::Long => (x - entry) * qty,
+                    Side::Short => (entry - x) * qty,
+                } - fees;
+                if made.abs() < 1e-9 { "breakeven" } else if made > 0.0 { "win" } else { "loss" }
+            }
+            _ => "open",
+        };
+        let done = status != "open";
+        client
+            .execute(
+                &write,
+                &[&owner, &source, &market, &side.id(), &opened_at, &entry, &qty, &status, &closed_at.filter(|_| done), &exit.filter(|_| done), &fees, &now, &leverage, &stop, &target, &fills, &opens],
+            )
+            .await?;
+        written += 1;
+        if fresh {
+            room -= 1;
+            kept.put(source, Held { side: side.id().into(), closed_at, opens, written: false });
+        }
+    }
+    Ok((written, left))
+}
+
+/// The trade `old` is `source` told a second time: gone, what was written on it kept with the other.
+async fn merge(client: &tokio_postgres::Transaction<'_>, owner: &str, source: &str, old: &str) -> ApiResult<()> {
+    client
+        .execute(
+            "WITH old AS (DELETE FROM journal_trade WHERE owner = $1 AND source = $3 RETURNING strategy, notes, tags, created_at)
+             UPDATE journal_trade t SET
+               strategy = CASE WHEN t.strategy = '' THEN old.strategy ELSE t.strategy END,
+               notes = CASE WHEN t.notes = '' OR t.notes = old.notes THEN old.notes WHEN old.notes = '' THEN t.notes ELSE t.notes || E'\n\n' || old.notes END,
+               tags = CASE WHEN t.tags = '{}' THEN old.tags ELSE t.tags END,
+               created_at = least(t.created_at, old.created_at)
+             FROM old WHERE t.owner = $1 AND t.source = $2",
+            &[&owner, &source, &old],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Fills a synced trade's rows may hold: a trip's, merged a minute and a kind (trade/trips).
+const MAX_SYNC_FILLS: usize = 400;
+
+/// A trade's fills as the page sent them: the entry, adds, takes and cuts, each a price, a size and
+/// a time. None sent, none kept.
+fn fills_of(raw: Option<&Value>) -> ApiResult<Vec<Fill>> {
+    let Some(list) = raw.and_then(Value::as_array) else { return Ok(Vec::new()) };
+    if list.len() > MAX_SYNC_FILLS {
+        return Err(ApiError::bad_request(format!("at most {MAX_SYNC_FILLS} fills a trade")));
+    }
+    let bad = || ApiError::bad_request("each fill must be {kind: entry|add|take|cut, price, qty, at}");
+    list.iter()
+        .map(|f| {
+            let kind = f.get("kind").and_then(Value::as_str).filter(|k| matches!(*k, "entry" | "add" | "take" | "cut")).ok_or_else(bad)?;
+            let num = |k: &str| f.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).ok_or_else(bad);
+            Ok(Fill::new(kind, num("price")?, num("qty")?, f.get("at").and_then(Value::as_i64).ok_or_else(bad)?, None))
+        })
+        .collect()
+}
+
+/// A trade as its owner tells it: everything put in and taken out, and so how it stands.
+#[derive(Debug, PartialEq)]
+struct ByHand {
+    /// The entry first, then the rest as they came.
+    fills: Vec<Fill>,
+    /// What it got out at on average and when the last of it went; None while some is held.
+    closed: Option<(f64, i64)>,
+}
+
+/// `fills` of a trade kept by hand: in at the entry, more at other prices, out in one go or in parts. None sent, None.
+fn by_hand(b: &Map<String, Value>) -> ApiResult<Option<ByHand>> {
+    if b.get("fills").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let bad = |why: &str| Err(ApiError::bad_request(why.to_owned()));
+    let mut fills = fills_of(b.get("fills"))?;
+    if fills.first().is_none_or(|f| f.kind != "entry") || fills[1..].iter().any(|f| f.kind == "entry") {
+        return bad("a trade starts with its entry, and has one");
+    }
+    let opened = fills[0].at;
+    if fills[1..].iter().any(|f| f.at < opened) {
+        return bad("nothing can fill before the entry");
+    }
+    fills[1..].sort_by_key(|f| f.at);
+    let mut book = Book::default();
+    for f in &mut fills {
+        if f.into_position() {
+            book.put(f.price, f.qty);
+        } else if f.qty > book.held() * (1.0 + 1e-6) {
+            return bad("more comes out than went in");
+        } else {
+            // Shares of a size end a hair off it: never more than is held.
+            f.qty = book.take(f.price, f.qty);
+        }
+    }
+    let last = fills.iter().rfind(|f| !f.into_position()).map(|f| f.at);
+    let closed = if book.held() > book.bought * 1e-6 { None } else { book.average_exit().zip(last) };
+    Ok(Some(ByHand { fills, closed }))
+}
+
+/// `legs` of a trade: `[{kind: take|cut|add, price, share}]`, part of it out on the way to its target or its stop, or
+/// more in between them. None sent, None; one its prices leave no room for is refused, not dropped.
+fn legs_told(b: &Map<String, Value>, entry: f64, stop: f64, target: f64) -> ApiResult<Option<Vec<Leg>>> {
+    let Some(raw) = b.get("legs").filter(|v| !v.is_null()) else { return Ok(None) };
+    let legs: Vec<Leg> = serde_json::from_value(raw.clone()).map_err(|_| ApiError::bad_request("each leg must be {kind: take|cut|add, price, share}"))?;
+    if legs.len() > MAX_LEGS {
+        return Err(ApiError::bad_request(format!("at most {MAX_LEGS} steps a trade")));
+    }
+    if !legs.iter().all(|l| l.fits(entry, stop, target)) {
+        return Err(ApiError::bad_request("a part goes out between the entry and the last stop or target, and more goes in between those two"));
+    }
+    Ok(Some(legs))
+}
+
+/// `PATCH /api/journal/{id}`: its strategy, notes, tags or fees; its entry, stop or
+/// target, and the `legs` between them; its size, `qty` at `leverage`; its `fills`, every
+/// step of it told by hand (`by_hand`), which says how it stands; or its status by hand — `closed` at `exit` (and
+/// `closedAt`), `open`, `breakeven`, `cancelled` — which takes it out of price's
 /// hands; or `auto: true`, which gives it back, weighed again from its start.
 pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
     let owner = owner(&headers)?;
     let b = body.as_object().ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
     let client = state.pool.get().await?;
     account_only(&client, &owner).await?;
-    let drawing_id: Option<i64> = client
-        .query_opt("SELECT drawing_id FROM journal_trade WHERE id = $1 AND owner = $2", &[&id, &owner])
+    let row = client
+        .query_opt("SELECT drawing_id, source IS NOT NULL FROM journal_trade WHERE id = $1 AND owner = $2", &[&id, &owner])
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("trade {id} not found")))?
-        .get(0);
+        .ok_or_else(|| ApiError::not_found(format!("trade {id} not found")))?;
+    let drawing_id: Option<i64> = row.get(0);
+    let hand = by_hand(b)?;
+    if hand.is_some() && row.get::<_, bool>(1) {
+        return Err(ApiError::bad_request("an exchange's trade stays as the exchange filled it"));
+    }
     let now = now_ms();
     if let Some(strategy) = short_text(b, "strategy")? {
         client.execute("UPDATE journal_trade SET strategy = $2 WHERE id = $1", &[&id, &strategy]).await?;
@@ -901,18 +1431,29 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
     if let Some(notes) = short_text(b, "notes")? {
         client.execute("UPDATE journal_trade SET notes = $2 WHERE id = $1", &[&id, &notes]).await?;
     }
+    if let Some(tags) = tags_of(b)? {
+        client.execute("UPDATE journal_trade SET tags = $2 WHERE id = $1", &[&id, &tags]).await?;
+    }
     if let Some(fees) = finite(b, "fees")? {
         client.execute("UPDATE journal_trade SET fees = $2 WHERE id = $1", &[&id, &fees]).await?;
     }
-    let prices = [finite(b, "entry")?, finite(b, "stop")?, finite(b, "target")?];
-    let size = [finite(b, "qty")?, finite(b, "leverage")?];
-    if prices.iter().chain(&size).any(Option::is_some) {
-        replan(&client, &owner, id, drawing_id, prices, size, now).await?;
+    // Told step by step, its first is its entry.
+    let first = hand.as_ref().map(|h| &h.fills[0]);
+    let prices = [first.map(|f| f.price).or(finite(b, "entry")?), finite(b, "stop")?, finite(b, "target")?];
+    let size = [first.map(|f| f.qty).or(finite(b, "qty")?), finite(b, "leverage")?];
+    if prices.iter().chain(&size).any(Option::is_some) || b.get("legs").is_some_and(|v| !v.is_null()) {
+        replan(&client, &owner, id, drawing_id, b, prices, size, hand.is_some(), now).await?;
+    }
+    if let Some(hand) = &hand {
+        keep_by_hand(&client, id, hand).await?;
     }
     // Read after the plan and the size, so a close by hand weighs the trade as it now is.
-    let row = client.query_one("SELECT entry, start_at, qty, opened_at, fills FROM journal_trade WHERE id = $1", &[&id]).await?;
+    let row = client.query_one("SELECT entry, start_at, qty, opened_at, fills, stop <> entry AND target <> entry FROM journal_trade WHERE id = $1", &[&id]).await?;
     let (entry, start_at, qty, opened_at): (f64, i64, f64, Option<i64>) = (row.get(0), row.get(1), row.get(2), row.get(3));
     if b.get("auto").and_then(Value::as_bool) == Some(true) {
+        if !row.get::<_, bool>(5) {
+            return Err(ApiError::bad_request("price needs a stop and a target to decide a trade by"));
+        }
         client
             .execute(
                 "UPDATE journal_trade SET auto = true, status = 'planned', opened_at = NULL, closed_at = NULL, exit = NULL, checked_until = start_at, fills = '[]'::jsonb
@@ -921,7 +1462,7 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
             )
             .await?;
     }
-    if let Some(status) = b.get("status").and_then(Value::as_str) {
+    if let Some(status) = b.get("status").and_then(Value::as_str).filter(|_| hand.is_none()) {
         let given = finite(b, "closedAt")?.map(|v| v as i64);
         if given.is_some_and(|at| at < opened_at.unwrap_or(start_at)) {
             return Err(ApiError::bad_request("it cannot close before it opened"));
@@ -952,10 +1493,21 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
                     )
                     .await?;
             }
+            // Not closed after all, and price does not follow it: held until the hand closes it.
+            "open" => {
+                let mut fills: Vec<Fill> = serde_json::from_value(row.get(4)).unwrap_or_default();
+                fills.retain(|f| !matches!(f.kind.as_str(), "hand" | "stop" | "target"));
+                client
+                    .execute(
+                        "UPDATE journal_trade SET auto = false, status = 'open', exit = NULL, closed_at = NULL, opened_at = COALESCE(opened_at, start_at), fills = $2 WHERE id = $1",
+                        &[&id, &serde_json::to_value(&fills).unwrap_or_default()],
+                    )
+                    .await?;
+            }
             "cancelled" => {
                 client.execute("UPDATE journal_trade SET auto = false, status = 'cancelled', exit = NULL, closed_at = $2 WHERE id = $1", &[&id, &closed_at]).await?;
             }
-            other => return Err(ApiError::bad_request(format!("a status set by hand is closed, breakeven or cancelled, not '{other}'"))),
+            other => return Err(ApiError::bad_request(format!("a status set by hand is open, closed, breakeven or cancelled, not '{other}'"))),
         }
     }
     let row = client
@@ -964,31 +1516,52 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
     Ok(Json(json!({ "trade": row_json(&row) })))
 }
 
-/// New prices or a new size for a trade, typed in the journal. One that follows
+/// A trade's steps as told by hand, over whatever price or the hand had made of it: open while some is held, closed at
+/// its average exit once none is.
+async fn keep_by_hand(client: &tokio_postgres::Client, id: i64, hand: &ByHand) -> ApiResult<()> {
+    let row = client.query_one("SELECT side, entry, stop, qty, legs FROM journal_trade WHERE id = $1", &[&id]).await?;
+    let side = Side::of(row.get(0)).ok_or_else(|| ApiError::bad_request("the trade has no side"))?;
+    let legs: Vec<Leg> = serde_json::from_value(row.get(4)).unwrap_or_default();
+    let risk = risked(side, row.get(1), row.get(2), row.get(3), &legs, &hand.fills);
+    let status = if hand.closed.is_some() { "closed" } else { "open" };
+    client
+        .execute(
+            "UPDATE journal_trade SET auto = false, status = $2, opened_at = $3, closed_at = $4, exit = $5, fills = $6, risk = $7 WHERE id = $1",
+            &[&id, &status, &hand.fills[0].at, &hand.closed.map(|c| c.1), &hand.closed.map(|c| c.0), &serde_json::to_value(&hand.fills).unwrap_or_default(), &risk],
+        )
+        .await?;
+    Ok(())
+}
+
+/// New prices, legs or a new size for a trade, typed in the journal. One that follows
 /// a drawing moves the drawing and sizes it by the margin that now is, so the
 /// chart shows it and moving the drawing keeps it, and follows it as it would a
 /// drag on the chart; one added by hand, or whose drawing is gone, takes them
 /// itself — weighed again from its start if its prices moved while price decides
 /// it, else what was filled keeps up, and it stays closed where it was.
-async fn replan(client: &tokio_postgres::Client, owner: &str, id: i64, drawing_id: Option<i64>, prices: [Option<f64>; 3], size: [Option<f64>; 2], now: i64) -> ApiResult<()> {
+/// `by_hand`: its steps are told in the same call, so price is not to decide it whatever it did till now.
+#[allow(clippy::too_many_arguments)]
+async fn replan(client: &tokio_postgres::Client, owner: &str, id: i64, drawing_id: Option<i64>, b: &Map<String, Value>, prices: [Option<f64>; 3], size: [Option<f64>; 2], by_hand: bool, now: i64) -> ApiResult<()> {
     let row = client
         .query_one("SELECT side, entry, stop, target, auto, status, qty, exit, opened_at, closed_at, fills, start_at, legs, leverage FROM journal_trade WHERE id = $1", &[&id])
         .await?;
     let side = Side::of(row.get(0)).ok_or_else(|| ApiError::bad_request("the trade has no side"))?;
     let [entry, stop, target] = [prices[0].unwrap_or(row.get(1)), prices[1].unwrap_or(row.get(2)), prices[2].unwrap_or(row.get(3))];
     let [qty, leverage] = [size[0].unwrap_or(row.get(6)), size[1].unwrap_or(row.get(13))];
-    let moved = [entry, stop, target] != [row.get::<_, f64>(1), row.get(2), row.get(3)];
+    let auto = row.get::<_, bool>(4) && !by_hand;
+    let was: Vec<Leg> = serde_json::from_value(row.get(12)).unwrap_or_default();
+    // Those it had, where none are told: what its new prices still leave room for.
+    let legs = legs_told(b, entry, stop, target)?.unwrap_or_else(|| was.iter().copied().filter(|l| l.fits(entry, stop, target)).collect());
+    let moved = [entry, stop, target] != [row.get::<_, f64>(1), row.get(2), row.get(3)] || legs != was;
     if !moved && [qty, leverage] == [row.get::<_, f64>(6), row.get(13)] {
         return Ok(());
     }
     if !(qty > 0.0 && leverage > 0.0) {
         return Err(ApiError::bad_request("its size and leverage must be above 0"));
     }
-    let sound = match side {
-        Side::Long => stop < entry && entry < target,
-        Side::Short => target < entry && entry < stop,
-    };
-    if !sound || entry <= 0.0 {
+    // Price decides one between its two ends, and a drawing has both; one kept by hand may have neither.
+    let ends = stop != entry && target != entry;
+    if !sound(side, entry, stop, target) || (!ends && (drawing_id.is_some() || auto)) {
         return Err(ApiError::bad_request("a long's stop goes below its entry and its target above; a short's the other way round"));
     }
     if let Some(drawing_id) = drawing_id {
@@ -1006,44 +1579,104 @@ async fn replan(client: &tokio_postgres::Client, owner: &str, id: i64, drawing_i
                 style.insert("sizeBy".into(), json!("margin"));
                 style.insert("margin".into(), json!(qty * entry / leverage));
                 style.insert("leverage".into(), json!(leverage));
+                if legs != was {
+                    style.insert("legs".into(), json!(legs.iter().map(Leg::written).collect::<Vec<_>>().join("|")));
+                }
             }
             client.execute("UPDATE drawing SET points = $2, style = $3 WHERE id = $1", &[&drawing_id, &drawing["points"], &drawing["style"]]).await?;
             sync_drawing(client, owner, &drawing).await?;
             return Ok(());
         }
     }
-    let legs: Vec<Leg> = serde_json::from_value(row.get(12)).unwrap_or_default();
-    let risk = worst_loss(side, entry, stop, qty, &legs);
-    if moved && row.get::<_, bool>(4) {
+    let kept = Kept { status: row.get(5), qty: row.get(6), exit: row.get(7), opened_at: row.get(8), closed_at: row.get(9), fills: serde_json::from_value(row.get(10)).unwrap_or_default() };
+    let legs_now = serde_json::to_value(&legs).unwrap_or_default();
+    if moved && auto {
         client
             .execute(
-                "UPDATE journal_trade SET entry = $2, stop = $3, target = $4, qty = $5, risk = $6, leverage = $7, status = 'planned', opened_at = NULL, closed_at = NULL, exit = NULL,
+                "UPDATE journal_trade SET entry = $2, stop = $3, target = $4, qty = $5, risk = $6, leverage = $7, legs = $8, status = 'planned', opened_at = NULL, closed_at = NULL, exit = NULL,
                      checked_until = start_at, fills = '[]'::jsonb WHERE id = $1",
-                &[&id, &entry, &stop, &target, &qty, &risk, &leverage],
+                &[&id, &entry, &stop, &target, &qty, &risked(side, entry, stop, qty, &legs, &[]), &leverage, &legs_now],
             )
             .await?;
     } else {
-        let kept = Kept { status: row.get(5), qty: row.get(6), exit: row.get(7), opened_at: row.get(8), closed_at: row.get(9), fills: serde_json::from_value(row.get(10)).unwrap_or_default() };
         let (fills, exit) = kept.follow(moved, entry, qty, row.get(11), now);
+        let filled: Vec<Fill> = fills.clone().and_then(|f| serde_json::from_value(f).ok()).unwrap_or(kept.fills);
         client
             .execute(
-                "UPDATE journal_trade SET entry = $2, stop = $3, target = $4, qty = $5, risk = $6, leverage = $7, fills = COALESCE($8, fills), exit = COALESCE($9, exit) WHERE id = $1",
-                &[&id, &entry, &stop, &target, &qty, &risk, &leverage, &fills, &exit],
+                "UPDATE journal_trade SET entry = $2, stop = $3, target = $4, qty = $5, risk = $6, leverage = $7, fills = COALESCE($8, fills), exit = COALESCE($9, exit), legs = $10 WHERE id = $1",
+                &[&id, &entry, &stop, &target, &qty, &risked(side, entry, stop, qty, &legs, &filled), &leverage, &fills, &exit, &legs_now],
             )
             .await?;
     }
     Ok(())
 }
 
-/// `DELETE /api/journal/{id}`: gone from the journal; its drawing, if it has one, stays on the chart.
+/// `DELETE /api/journal/{id}`: gone from the journal; its drawing, if it has one, stays on the chart, set to be kept out
+/// of the journal from now on, or moving it would put the trade back.
+/// One from an exchange stays gone: the sync, sending it again, is told to leave it out.
 pub async fn delete_one(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let owner = owner(&headers)?;
     let client = state.pool.get().await?;
     account_only(&client, &owner).await?;
-    match client.execute("DELETE FROM journal_trade WHERE id = $1 AND owner = $2", &[&id, &owner]).await? {
-        0 => Err(ApiError::not_found(format!("trade {id} not found"))),
-        _ => Ok(Json(json!({ "id": id }))),
+    if !remove_trade(&client, &owner, id).await? {
+        return Err(ApiError::not_found(format!("trade {id} not found")));
     }
+    Ok(Json(json!({ "id": id })))
+}
+
+/// The most trades one call deletes: far past what a journal holds, short of what would hold the database up.
+const DELETE_MOST: usize = 20_000;
+
+#[derive(Deserialize)]
+pub struct Chosen {
+    ids: Vec<i64>,
+}
+
+/// `POST /api/journal/delete`: the trades chosen, all in one go and for good, each kept out as `delete_one` keeps it.
+/// Answers which were there to delete.
+pub async fn delete_many(State(state): State<AppState>, headers: HeaderMap, Json(chosen): Json<Chosen>) -> ApiResult<Json<Value>> {
+    let owner = owner(&headers)?;
+    if chosen.ids.is_empty() || chosen.ids.len() > DELETE_MOST {
+        return Err(ApiError::bad_request(format!("name 1 to {DELETE_MOST} trades")));
+    }
+    let client = state.pool.get().await?;
+    account_only(&client, &owner).await?;
+    Ok(Json(json!({ "ids": remove_trades(&client, &owner, &chosen.ids).await? })))
+}
+
+/// A trade taken out of its owner's journal, and kept out where an exchange tells of it; false where there is none.
+async fn remove_trade(client: &tokio_postgres::Client, owner: &str, id: i64) -> ApiResult<bool> {
+    Ok(!remove_trades(client, owner, &[id]).await?.is_empty())
+}
+
+/// Those of `ids` that are the owner's, taken out in one statement: all of them and what keeps them out, or nothing.
+async fn remove_trades(client: &tokio_postgres::Client, owner: &str, ids: &[i64]) -> ApiResult<Vec<i64>> {
+    let gone = client
+        .query(
+            "WITH gone AS (DELETE FROM journal_trade WHERE owner = $1 AND id = ANY($2) RETURNING id, source, opens, drawing_id),
+                  kept_out AS (INSERT INTO journal_skip (owner, source, at, opens) SELECT $1, source, $3, opens FROM gone WHERE source IS NOT NULL ON CONFLICT DO NOTHING),
+                  drawn AS (UPDATE drawing SET style = style || '{\"journal\": false}'::jsonb WHERE owner = $1 AND id IN (SELECT drawing_id FROM gone))
+             SELECT id FROM gone",
+            &[&owner, &ids, &now_ms()],
+        )
+        .await?;
+    Ok(gone.iter().map(|r| r.get(0)).collect())
+}
+
+/// `DELETE /api/journal/synced`: every trade the exchanges' fills wrote, gone and left out from then on;
+/// the ones written by hand stay.
+pub async fn delete_synced(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let owner = owner(&headers)?;
+    let client = state.pool.get().await?;
+    account_only(&client, &owner).await?;
+    let gone = client
+        .query(
+            "WITH gone AS (DELETE FROM journal_trade WHERE owner = $1 AND source IS NOT NULL RETURNING source, opens)
+             INSERT INTO journal_skip (owner, source, at, opens) SELECT $1, source, $2, opens FROM gone ON CONFLICT DO NOTHING RETURNING source",
+            &[&owner, &now_ms()],
+        )
+        .await?;
+    Ok(Json(json!({ "deleted": gone.len() })))
 }
 
 /// An ISO week: `2026-W42`.
@@ -1074,14 +1707,24 @@ pub async fn save_review(State(state): State<AppState>, headers: HeaderMap, Path
     let now = now_ms();
     let client = state.pool.get().await?;
     account_only(&client, &owner).await?;
-    client
+    if !keep_review(&client, &owner, &week, &Value::Object(answers.clone()), now, MAX_REVIEWS).await? {
+        return Err(ApiError::bad_request(format!("an account may keep at most {MAX_REVIEWS} weekly reviews")));
+    }
+    Ok(Json(json!({ "week": week, "savedAt": now })))
+}
+
+/// A week's review written down: false where it is a new one and `most` others are held.
+async fn keep_review(client: &tokio_postgres::Client, owner: &str, week: &str, answers: &Value, now: i64, most: i64) -> ApiResult<bool> {
+    let n = client
         .execute(
-            "INSERT INTO journal_review (owner, week, answers, saved_at) VALUES ($1, $2, $3, $4)
+            "INSERT INTO journal_review (owner, week, answers, saved_at)
+             SELECT $1::text, $2::text, $3::jsonb, $4::bigint
+             WHERE (SELECT count(*) FROM journal_review WHERE owner = $1) < $5 OR EXISTS (SELECT 1 FROM journal_review WHERE owner = $1 AND week = $2)
              ON CONFLICT (owner, week) DO UPDATE SET answers = EXCLUDED.answers, saved_at = EXCLUDED.saved_at",
-            &[&owner, &week, &Value::Object(answers.clone()), &now],
+            &[&owner, &week, &answers, &now, &most],
         )
         .await?;
-    Ok(Json(json!({ "week": week, "savedAt": now })))
+    Ok(n > 0)
 }
 
 #[cfg(test)]
@@ -1096,6 +1739,444 @@ mod tests {
 
     fn bar(t: i64, h: f64, l: f64) -> Candle {
         candle(t, (h + l) / 2.0, h, l, (h + l) / 2.0)
+    }
+
+    /// On the scenarios' database, which CI has.
+    #[tokio::test]
+    async fn a_full_journal_keeps_its_trades_up_to_date_and_takes_no_more() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-test-{}", now_ms());
+        let mut client = pool.get().await.unwrap();
+        // A minute apart: a moment apart, one told by two devices is what they would be.
+        let trades = |n: std::ops::Range<i64>, qty: f64| n.map(|i| json!({ "source": format!("gate:{}", i * 60_000), "market": "binance-perp:BTCUSDT", "side": "long", "entry": 100, "qty": qty, "openedAt": i * 60_000 })).collect::<Vec<_>>();
+        assert_eq!(keep_synced(&mut client, &owner, &trades(0..5, 1.0), 3).await.unwrap(), (3, 2), "as many as there is room for");
+        assert_eq!(keep_synced(&mut client, &owner, &trades(0..5, 2.0), 3).await.unwrap(), (3, 2), "those held are still brought up to date");
+        let sizes: Vec<f64> = client.query("SELECT qty FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        assert_eq!(sizes, [2.0, 2.0, 2.0]);
+        // One taken out keeps its place, or taking out and syncing again would never end.
+        client.execute("DELETE FROM journal_trade WHERE owner = $1 AND source = 'gate:0'", &[&owner]).await.unwrap();
+        client.execute("INSERT INTO journal_skip (owner, source, at) VALUES ($1, 'gate:0', 0)", &[&owner]).await.unwrap();
+        assert_eq!(keep_synced(&mut client, &owner, &trades(0..5, 2.0), 3).await.unwrap(), (2, 2));
+        assert_eq!(keep_synced(&mut client, &owner, &trades(0..5, 2.0), 4).await.unwrap(), (3, 1), "room for one more is one more");
+        // The same trade twice in one call is one.
+        assert_eq!(keep_synced(&mut client, &owner, &[trades(7..8, 1.0), trades(7..8, 1.0), trades(8..9, 1.0)].concat(), 5).await.unwrap(), (2, 1));
+
+        let answers = json!({ "q1": "held to the plan" });
+        assert!(keep_review(&client, &owner, "2026-W50", &answers, 1, 2).await.unwrap());
+        assert!(keep_review(&client, &owner, "2026-W51", &answers, 1, 2).await.unwrap());
+        assert!(!keep_review(&client, &owner, "2026-W52", &answers, 1, 2).await.unwrap(), "no room for a third");
+        assert!(keep_review(&client, &owner, "2026-W51", &answers, 9, 2).await.unwrap(), "one held is still written over");
+        let saved: Vec<i64> = client.query("SELECT saved_at FROM journal_review WHERE owner = $1 ORDER BY week", &[&owner]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        assert_eq!(saved, [1, 9]);
+        for table in ["journal_trade", "journal_skip", "journal_review"] {
+            client.execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&owner]).await.unwrap();
+        }
+    }
+
+    /// Opened on the laptop, closed on the phone: one trade, whichever tells it, and closed once it is.
+    #[tokio::test]
+    async fn a_trade_told_by_two_devices_is_one_and_stays_closed() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-devices-{}", now_ms());
+        let mut client = pool.get().await.unwrap();
+        let at = 1_766_588_400_000_i64;
+        let name = |who: &str, at: i64| format!("bitget:mainnet:{who}:BTC:{at}");
+        let trade = |source: String, was: Option<String>, opened: i64, closed: bool| {
+            let mut t = json!({ "source": source, "was": was, "market": "bitget-perp:BTCUSDT", "side": "long", "entry": 47_000, "qty": 0.01, "openedAt": opened, "stop": 46_000 });
+            if closed {
+                t["exit"] = json!(46_800);
+                t["closedAt"] = json!(at + 60_000);
+            }
+            t
+        };
+        let rows = async || -> Vec<(String, String)> { pool.get().await.unwrap().query("SELECT source, status FROM journal_trade WHERE owner = $1 ORDER BY opened_at, id", &[&owner]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect() };
+        // The laptop, as it went by its key; then the phone, by a key of its own, which read the fill back 7 ms later.
+        keep_synced(&mut client, &owner, &[trade(name("laptopkey", at), None, at, false)], 9).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade(name("77", at), Some(name("laptopkey", at)), at, false)], 9).await.unwrap();
+        assert_eq!(rows().await, [(name("77", at), "open".to_string())], "by the account's number from now on");
+        keep_synced(&mut client, &owner, &[trade(name("77", at + 7), Some(name("phonekey", at + 7)), at + 7, true)], 9).await.unwrap();
+        assert_eq!(rows().await, [(name("77", at + 7), "loss".to_string())], "closed by the phone, and still one trade");
+        // The laptop wakes with what it knew when it slept.
+        keep_synced(&mut client, &owner, &[trade(name("77", at), Some(name("laptopkey", at)), at, false)], 9).await.unwrap();
+        assert_eq!(rows().await, [(name("77", at), "loss".to_string())], "closed is closed");
+        // Two of one device within the second are two; another account's at the same moment is another.
+        keep_synced(&mut client, &owner, &[trade(name("77", at), None, at, true), trade(name("77", at + 500), None, at + 500, true)], 9).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade(name("88", at), None, at, true)], 9).await.unwrap();
+        assert_eq!(rows().await.len(), 3);
+        // Taken out of the journal, it stays out under its other names as well.
+        client.execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+        client.execute("INSERT INTO journal_skip (owner, source, at) VALUES ($1, $2, 0)", &[&owner, &name("laptopkey", at)]).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade(name("77", at + 7), Some(name("laptopkey", at + 7)), at + 7, true)], 9).await.unwrap();
+        assert_eq!(rows().await, []);
+        // One held twice from before, under each device's key: the one taken out, the other goes on.
+        client.execute("DELETE FROM journal_skip WHERE owner = $1", &[&owner]).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade(name("77", at), None, at, false)], 9).await.unwrap();
+        client.execute("INSERT INTO journal_skip (owner, source, at) VALUES ($1, $2, 0)", &[&owner, &name("phonekey", at)]).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade(name("77", at), Some(name("phonekey", at)), at, true)], 9).await.unwrap();
+        assert_eq!(rows().await, [(name("77", at), "loss".to_string())]);
+        for table in ["journal_trade", "journal_skip"] {
+            client.execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&owner]).await.unwrap();
+        }
+    }
+
+    /// Opened on the laptop and closed on the phone, both awake: each hears of the close at once, and both write it down
+    /// in the same moment. One trade, whatever each calls it.
+    #[tokio::test]
+    async fn two_devices_writing_at_once_leave_one_trade() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-at-once-{}", now_ms());
+        let count = async || -> i64 { pool.get().await.unwrap().query_one("SELECT count(*) FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap().get(0) };
+        for round in 0..40_i64 {
+            let at = 1_766_588_400_000_i64 + round * 600_000;
+            // By the account's number on both; the phone read the opening back 7 ms later than the laptop heard it.
+            let told = |opened: i64, closed: bool| {
+                let mut t = json!({ "source": format!("bitget:mainnet:77:BTC:{opened}"), "market": "bitget-perp:BTCUSDT", "side": "long", "entry": 47_000, "qty": 0.01, "openedAt": opened, "opens": [format!("e{round}")] });
+                if closed {
+                    t["exit"] = json!(46_800);
+                    t["closedAt"] = json!(at + 60_000);
+                }
+                vec![t]
+            };
+            let send = async |list: Vec<Value>| {
+                let mut client = pool.get().await.unwrap();
+                keep_synced(&mut client, &owner, &list, 99).await.unwrap();
+            };
+            send(told(at, false)).await;
+            tokio::join!(send(told(at, true)), send(told(at + 7, true)), send(told(at, true)), send(told(at + 7, true)));
+            assert_eq!(count().await, round + 1, "round {round}");
+        }
+        pool.get().await.unwrap().execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+    }
+
+    /// An exchange that does not say the account's number (Bybit, OKX, Binance): each device goes by an API key of its
+    /// own. The fill that opened it is the same one.
+    #[tokio::test]
+    async fn a_trade_told_under_two_keys_is_one_by_the_fill_that_opened_it() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-keys-{}", now_ms());
+        let mut client = pool.get().await.unwrap();
+        let at = 1_766_588_400_000_i64;
+        let trade = |key: &str, side: &str, opened: i64, opens: Value, closed: bool| {
+            let mut t = json!({ "source": format!("bybit:mainnet:{key}:BTC:{opened}"), "market": "bybit-perp:BTCUSDT", "side": side, "entry": 100, "qty": 1, "openedAt": opened, "opens": opens });
+            if closed {
+                t["exit"] = json!(110);
+                t["closedAt"] = json!(at + 60_000);
+            }
+            t
+        };
+        macro_rules! rows {
+            () => {{
+                let rows = client.query("SELECT source, status, notes FROM journal_trade WHERE owner = $1 ORDER BY opened_at, id", &[&owner]).await.unwrap();
+                rows.iter().map(|r| (r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, String>(2))).collect::<Vec<_>>()
+            }};
+        }
+        let row = |key: &str, at: i64, status: &str, notes: &str| (format!("bybit:mainnet:{key}:BTC:{at}"), status.to_string(), notes.to_string());
+        keep_synced(&mut client, &owner, &[trade("laptop", "long", at, json!(["a", "b"]), false)], 9).await.unwrap();
+        client.execute("UPDATE journal_trade SET notes = 'mine' WHERE owner = $1", &[&owner]).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade("phone", "long", at + 5, json!(["b", "a"]), true)], 9).await.unwrap();
+        assert_eq!(rows!(), [row("phone", at + 5, "win", "mine")], "one trade, its notes kept");
+        keep_synced(&mut client, &owner, &[trade("laptop", "long", at, json!(["a", "b"]), true)], 9).await.unwrap();
+        assert_eq!(rows!(), [row("laptop", at, "win", "mine")]);
+        // The same moment on another account of theirs, by another fill (a basket over two): a trade of its own.
+        keep_synced(&mut client, &owner, &[trade("second", "long", at, json!(["z"]), true)], 9).await.unwrap();
+        assert_eq!(rows!().len(), 2);
+        // Deleted, it stays out whichever device tells of it.
+        remove_trade(&client, &owner, client.query_one("SELECT id FROM journal_trade WHERE owner = $1 AND source LIKE '%laptop%'", &[&owner]).await.unwrap().get(0)).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade("phone", "long", at + 5, json!(["a", "b"]), true)], 9).await.unwrap();
+        assert_eq!(rows!(), [row("second", at, "win", "")]);
+
+        // Doubled before this was so, under each key and with no fills named: the first call that knows both makes them one.
+        client.execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+        client.execute("DELETE FROM journal_skip WHERE owner = $1", &[&owner]).await.unwrap();
+        for key in ["laptop", "phone"] {
+            keep_synced(&mut client, &owner, &[trade(key, "long", at, json!([]), true)], 9).await.unwrap();
+        }
+        client.execute("UPDATE journal_trade SET notes = 'from the phone' WHERE owner = $1 AND source LIKE '%phone%'", &[&owner]).await.unwrap();
+        assert_eq!(rows!().len(), 2, "nothing says they are one");
+        keep_synced(&mut client, &owner, &[trade("laptop", "long", at, json!(["a"]), true)], 9).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade("phone", "long", at, json!(["a"]), true)], 9).await.unwrap();
+        assert_eq!(rows!(), [row("phone", at, "win", "from the phone")]);
+        for table in ["journal_trade", "journal_skip"] {
+            client.execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&owner]).await.unwrap();
+        }
+    }
+
+    /// Written before a device waited for its fills: told a long was closed, and not yet by which fill, it had read that
+    /// fill as a short, open until the next long.
+    #[tokio::test]
+    async fn a_trade_that_never_was_goes_and_a_real_reversal_stays() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-never-{}", now_ms());
+        let mut client = pool.get().await.unwrap();
+        let t = 1_766_588_400_000_i64;
+        let trade = |key: &str, side: &str, from: i64, to: Option<i64>, opens: Value| json!({ "source": format!("bybit:mainnet:{key}:BTC:{from}"), "market": "bybit-perp:BTCUSDT", "side": side, "entry": 100, "qty": 1, "openedAt": from, "opens": opens, "exit": to.map(|_| 110), "closedAt": to });
+        let sides = async || -> Vec<(String, i64)> { pool.get().await.unwrap().query("SELECT side, opened_at FROM journal_trade WHERE owner = $1 ORDER BY opened_at", &[&owner]).await.unwrap().iter().map(|r| (r.get(0), r.get::<_, i64>(1) - t)).collect() };
+        let real = [trade("k", "long", t, Some(t + 60_000), json!(["a"])), trade("k", "long", t + 120_000, None, json!(["c"]))];
+        for (notes, left) in [("", vec![("long".to_string(), 0), ("long".to_string(), 120_000)]), ("why?", vec![("long".to_string(), 0), ("short".to_string(), 60_000), ("long".to_string(), 120_000)])] {
+            keep_synced(&mut client, &owner, &[trade("k", "short", t + 60_000, Some(t + 120_000), json!([]))], 9).await.unwrap();
+            client.execute("UPDATE journal_trade SET notes = $2 WHERE owner = $1 AND side = 'short'", &[&owner, &notes]).await.unwrap();
+            keep_synced(&mut client, &owner, &real, 9).await.unwrap();
+            assert_eq!(sides().await, left, "written on ({notes:?}), it is the reader's to delete");
+            client.execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+        }
+        // A piece of a long, told as one of its own before the rest had come; and one opened after it, which is another.
+        keep_synced(&mut client, &owner, &[trade("k", "long", t + 9_000, None, json!(["b"]))], 9).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade("k", "long", t, Some(t + 60_000), json!(["a"])), trade("k", "long", t + 70_000, None, json!(["c"]))], 9).await.unwrap();
+        assert_eq!(sides().await, [("long".to_string(), 0), ("long".to_string(), 70_000)]);
+        client.execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+        // Turned round in one order: every device's fills tell of the short, under whichever key it was written.
+        keep_synced(&mut client, &owner, &[trade("k", "long", t, Some(t + 60_000), json!([])), trade("k", "short", t + 60_000, None, json!([]))], 9).await.unwrap();
+        keep_synced(&mut client, &owner, &[trade("k", "long", t, Some(t + 60_000), json!(["a"])), trade("k", "short", t + 60_004, None, json!(["b"]))], 9).await.unwrap();
+        assert_eq!(sides().await, [("long".to_string(), 0), ("short".to_string(), 60_000)], "one short, opened when it was first told to have");
+        client.execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+    }
+
+    /// Journals as they stood before (V77), doubles and trades that never were among the real ones: cleaned by the first
+    /// sync of each device, every real trade there once and nothing that was written lost.
+    #[tokio::test]
+    async fn an_old_journal_is_cleaned_of_nothing_real_and_nothing_written() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let mut client = pool.get().await.unwrap();
+        for seed in 1..=80_u64 {
+            let owner = format!("journal-old-{seed}-{}", now_ms());
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let name = |who: &str, at: i64| format!("bybit:mainnet:{who}:BTC:{at}");
+            let (mut real, mut old) = (Vec::new(), Vec::new());
+            let (mut at, mut side) = (1_766_588_400_000_i64, "long");
+            for i in 0..10 {
+                let to = at + [300, 5_000, 60_000, 3_600_000][below(4) as usize];
+                let (gap, turn) = [(0, true), (40, below(2) == 0), (600, below(2) == 0), (90_000, below(2) == 0)][below(4) as usize];
+                let last = i == 9;
+                let held = last && below(2) == 0;
+                real.push((at, (!held).then_some(to), side));
+                let note = |kind: &str, on: bool| if on { format!("{kind}{i}") } else { String::new() };
+                old.push((name("77", at), side, at, (!held).then_some(to), note("real", below(3) == 0)));
+                if below(2) == 0 {
+                    // Told by the phone too, a few ms off, under the account's number or a key of its own; left open where the
+                    // laptop closed it.
+                    let near = at + 1 + below(35) as i64;
+                    old.push((name(["77", "phone"][below(2) as usize], near), side, near, (!held && below(2) == 0).then_some(to), note("double", below(2) == 0)));
+                }
+                let other = if side == "long" { "short" } else { "long" };
+                if gap > 1_000 && !held && below(2) == 0 {
+                    old.push((name("77", to), other, to, (!last).then_some(to + gap), note("false", below(3) == 0)));
+                }
+                at = to + gap;
+                side = if turn { other } else { side };
+            }
+            for (source, side, from, to, notes) in &old {
+                client
+                    .execute(
+                        "INSERT INTO journal_trade (owner, source, market, side, start_at, entry, stop, target, risk, qty, status, opened_at, closed_at, exit, fees, auto, checked_until, created_at, updated_at, leverage, notes)
+                         VALUES ($1, $2, 'bybit-perp:BTCUSDT', $3, $4, 100, 100, 100, 0, 1, CASE WHEN $5::bigint IS NULL THEN 'open' ELSE 'win' END, $4, $5, CASE WHEN $5::bigint IS NULL THEN NULL ELSE 110::float8 END, 0, FALSE, $4, $4, $4, 1, $6)",
+                        &[&owner, source, side, from, to, notes],
+                    )
+                    .await
+                    .unwrap();
+            }
+            for key in ["laptop", "phone", "laptop"] {
+                let told: Vec<Value> = real
+                    .iter()
+                    .map(|(from, to, side)| json!({ "source": name("77", *from), "was": name(key, *from), "market": "bybit-perp:BTCUSDT", "side": side, "entry": 100, "qty": 1, "openedAt": from, "opens": [from.to_string()], "exit": to.map(|_| 110), "closedAt": to }))
+                    .collect();
+                keep_synced(&mut client, &owner, &told, 99).await.unwrap();
+            }
+            let rows = client.query("SELECT source, notes, closed_at, side, opened_at FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+            let rows: Vec<(String, String, Option<i64>, String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))).collect();
+            for (from, to, _) in &real {
+                assert_eq!(rows.iter().filter(|r| r.0 == name("77", *from) && r.2 == *to).count(), 1, "seed {seed}: the trade of {from} is there once");
+            }
+            for r in rows.iter().filter(|r| !real.iter().any(|(from, ..)| r.0 == name("77", *from))) {
+                // One that a real trade of its side opened within a second of may be that trade: left to the reader.
+                let unsure = real.iter().any(|(from, _, side)| *side == r.3 && (from - r.4).abs() <= SAME_MS);
+                assert!(r.1.starts_with("false") || unsure, "seed {seed}: {r:?} is none of the real ones, nor written on");
+            }
+            let written: String = rows.iter().map(|r| format!("{}\n", r.1)).collect();
+            for (.., notes) in old.iter().filter(|o| !o.4.is_empty()) {
+                assert!(written.lines().any(|l| l == notes), "seed {seed}: {notes} was written, and is gone");
+            }
+            client.execute("DELETE FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap();
+        }
+    }
+
+    /// Kept in step unless its settings say no; and taken out of the journal, a drag of it does not put it back.
+    #[tokio::test]
+    async fn a_drawing_is_a_trade_unless_it_is_set_not_to_be() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-drawn-{}", now_ms());
+        let client = pool.get().await.unwrap();
+        client.execute("INSERT INTO account (provider, subject, owner, name, since) VALUES ('discord', $1, $1, 'dee', 0)", &[&owner]).await.unwrap();
+        let at = now_ms() - 3_600_000;
+        let id: i64 = client
+            .query_one(
+                "INSERT INTO drawing (owner, market, timeframe, kind, points) VALUES ($1, 'binance-perp:BTCUSDT', '1h', 'long', '[{}]') RETURNING id",
+                &[&owner],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let drawn = |entry: i64, style: Value| {
+            json!({ "id": id, "market": "binance-perp:BTCUSDT", "kind": "long", "timeframe": "1h", "createdAt": at, "style": style,
+                    "points": [{ "time": at, "price": entry }, { "time": at, "price": 90 }, { "time": at + 7_200_000, "price": 130 }] })
+        };
+        let trades = async || -> Vec<(f64, bool)> {
+            pool.get().await.unwrap().query("SELECT entry, drawing_id IS NOT NULL FROM journal_trade WHERE owner = $1 ORDER BY id", &[&owner]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect()
+        };
+        sync_drawing(&client, &owner, &drawn(100, json!({}))).await.unwrap();
+        assert_eq!(trades().await, [(100.0, true)], "in step unless told otherwise");
+        sync_drawing(&client, &owner, &drawn(101, json!({ "journal": true }))).await.unwrap();
+        assert_eq!(trades().await, [(101.0, true)]);
+        // Set not to: with nothing written on it the trade goes, and moving the drawing makes none.
+        sync_drawing(&client, &owner, &drawn(101, json!({ "journal": false }))).await.unwrap();
+        sync_drawing(&client, &owner, &drawn(102, json!({ "journal": false }))).await.unwrap();
+        assert_eq!(trades().await, []);
+        // And back.
+        sync_drawing(&client, &owner, &drawn(102, json!({ "journal": true }))).await.unwrap();
+        assert_eq!(trades().await, [(102.0, true)]);
+        // Written on, or closed by hand, it is the reader's: it stays, on its own, and is the drawing's again when that is set back.
+        for said in ["notes = 'why?'", "strategy = 'breakout'", "tags = '{fomo}'", "auto = false, status = 'closed', exit = 110"] {
+            client.execute(&format!("UPDATE journal_trade SET {said} WHERE owner = $1"), &[&owner]).await.unwrap();
+            sync_drawing(&client, &owner, &drawn(102, json!({ "journal": false }))).await.unwrap();
+            assert_eq!(trades().await, [(102.0, false)], "{said}");
+            sync_drawing(&client, &owner, &drawn(102, json!({}))).await.unwrap();
+            assert_eq!(trades().await, [(102.0, true)], "{said}");
+            client.execute("UPDATE journal_trade SET notes = '', strategy = '', tags = '{}', auto = true, status = 'planned', exit = NULL WHERE owner = $1", &[&owner]).await.unwrap();
+        }
+        // Deleted in the journal: the drawing stays, set not to be a trade.
+        let trade: i64 = client.query_one("SELECT id FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap().get(0);
+        assert!(remove_trade(&client, &owner, trade).await.unwrap());
+        let style: Value = client.query_one("SELECT style FROM drawing WHERE id = $1", &[&id]).await.unwrap().get(0);
+        assert_eq!(style, json!({ "journal": false }));
+        sync_drawing(&client, &owner, &drawn(103, style)).await.unwrap();
+        assert_eq!(trades().await, []);
+        for table in ["journal_trade", "drawing", "account"] {
+            client.execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&owner]).await.unwrap();
+        }
+    }
+
+    /// Chosen together: gone together, for good, and only the owner's own.
+    #[tokio::test]
+    async fn trades_chosen_together_are_deleted_together() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let owner = format!("journal-chosen-{}", now_ms());
+        let other = format!("{owner}-other");
+        let mut client = pool.get().await.unwrap();
+        for who in [&owner, &other] {
+            client.execute("INSERT INTO account (provider, subject, owner, name, since) VALUES ('discord', $1, $1, 'dee', 0)", &[who]).await.unwrap();
+        }
+        let at = 1_766_588_400_000_i64;
+        let synced = |n: std::ops::Range<i64>| {
+            n.map(|i| json!({ "source": format!("gate:mainnet:key:BTC:{i}"), "market": "gate-perp:BTCUSDT", "side": "long", "entry": 100, "exit": 110, "qty": 1, "openedAt": at + i * 1000, "closedAt": at + i * 1000 + 500 }))
+                .collect::<Vec<_>>()
+        };
+        keep_synced(&mut client, &owner, &synced(0..4), 50).await.unwrap();
+        keep_synced(&mut client, &other, &synced(0..1), 50).await.unwrap();
+        let drawing: i64 = client
+            .query_one("INSERT INTO drawing (owner, market, timeframe, kind, points) VALUES ($1, 'binance-perp:BTCUSDT', '1h', 'long', '[{}]') RETURNING id", &[&owner])
+            .await
+            .unwrap()
+            .get(0);
+        let drawn = json!({ "id": drawing, "market": "binance-perp:BTCUSDT", "kind": "long", "timeframe": "1h", "createdAt": at, "style": {},
+                            "points": [{ "time": at, "price": 100 }, { "time": at, "price": 90 }, { "time": at + 7_200_000, "price": 130 }] });
+        sync_drawing(&client, &owner, &drawn).await.unwrap();
+        let ids = async |who: &str| -> Vec<i64> { client.query("SELECT id FROM journal_trade WHERE owner = $1 ORDER BY id", &[&who]).await.unwrap().iter().map(|r| r.get(0)).collect() };
+        let (mine, theirs) = (ids(&owner).await, ids(&other).await);
+        assert_eq!((mine.len(), theirs.len()), (5, 1));
+        // All but the first, one of someone else's and one that never was.
+        let mut gone = remove_trades(&client, &owner, &[&mine[1..], &theirs[..], &[i64::MAX]].concat()).await.unwrap();
+        gone.sort();
+        assert_eq!(gone, mine[1..], "answered: what was the owner's own");
+        assert_eq!((ids(&owner).await, ids(&other).await), (mine[..1].to_vec(), theirs));
+        assert!(remove_trades(&client, &owner, &mine[1..]).await.unwrap().is_empty(), "there is nothing left of them");
+        // Neither the exchange's telling nor the drawing's moving brings one back.
+        let style: Value = client.query_one("SELECT style FROM drawing WHERE id = $1", &[&drawing]).await.unwrap().get(0);
+        assert_eq!(style, json!({ "journal": false }));
+        drop(ids);
+        keep_synced(&mut client, &owner, &synced(0..4), 50).await.unwrap();
+        let left: i64 = client.query_one("SELECT COUNT(*) FROM journal_trade WHERE owner = $1", &[&owner]).await.unwrap().get(0);
+        assert_eq!(left, 1);
+        for table in ["journal_trade", "journal_skip", "drawing", "account"] {
+            client.execute(&format!("DELETE FROM {table} WHERE owner = $1 OR owner = $2"), &[&owner, &other]).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_trade_by_hand_may_have_no_stop_or_target() {
+        assert!(sound(Side::Long, 100.0, 95.0, 110.0) && sound(Side::Short, 100.0, 105.0, 90.0));
+        assert!(sound(Side::Long, 100.0, 100.0, 100.0) && sound(Side::Short, 100.0, 105.0, 100.0), "none set is at the entry");
+        assert!(!sound(Side::Long, 100.0, 105.0, 110.0) && !sound(Side::Short, 100.0, 105.0, 110.0));
+        let tags = |v: Value| tags_of(json!({ "tags": v }).as_object().unwrap());
+        assert_eq!(tags(json!(["fomo", " size ", "fomo"])).ok(), Some(Some(vec!["fomo".into(), "size".into()])));
+        assert_eq!(tags(json!([])).ok(), Some(Some(vec![])), "none is none, not left as it was");
+        assert!(tags(json!([1])).is_err() && tags(json!("fomo")).is_err() && tags(json!([""])).is_err());
+        // Closed, opened again and its entry moved: closed once more, it is weighed from where it now says it went in.
+        let reopened = Kept { status: "open".into(), qty: 1.0, exit: None, opened_at: Some(MINUTE), closed_at: None, fills: vec![Fill::new("entry", 3000.0, 1.0, MINUTE, None)] };
+        let (fills, exit) = reopened.follow(true, 3100.0, 2.0, 0, 9 * MINUTE);
+        let fills: Vec<Fill> = serde_json::from_value(fills.unwrap()).unwrap();
+        assert_eq!((fills.len(), fills[0].price, fills[0].qty, fills[0].at, exit), (1, 3100.0, 2.0, MINUTE, None));
+    }
+
+    /// `fills` as the page sends them, through the door the API reads them by.
+    fn told(fills: Value) -> ApiResult<Option<ByHand>> {
+        by_hand(json!({ "fills": fills }).as_object().unwrap())
+    }
+
+    #[test]
+    fn a_trade_told_step_by_step_says_how_it_stands() {
+        let fill = |kind: &str, price: f64, qty: f64, at: i64| json!({ "kind": kind, "price": price, "qty": qty, "at": at });
+        // In twice, half out, still held: open.
+        let half = told(json!([fill("entry", 100.0, 1.0, 10), fill("take", 110.0, 1.0, 30), fill("add", 90.0, 1.0, 20)])).ok().flatten().unwrap();
+        assert_eq!((half.closed, half.fills.iter().map(|f| f.at).collect::<Vec<_>>()), (None, vec![10, 20, 30]), "in the order they came, whichever was typed first");
+        // The rest out in thirds: a share's rounding is not a coin still held, nor one too many.
+        let third = 2.0 / 3.0;
+        let all = told(json!([fill("entry", 100.0, 1.0, 10), fill("add", 90.0, 1.0, 20), fill("take", 110.0, third, 30), fill("take", 120.0, third, 40), fill("cut", 95.0, third + 1e-9, 50)])).ok().flatten().unwrap();
+        let (exit, at) = all.closed.unwrap();
+        assert!((exit - 325.0 / 3.0).abs() < 1e-6 && at == 50, "{exit} at {at}");
+        assert!((Book::of(&all.fills).made(1.0) - (325.0 / 3.0 - 95.0) * 2.0).abs() < 1e-6, "weighed against the average entry");
+        assert_eq!(told(Value::Null).ok(), Some(None), "none told, nothing changes");
+        for wrong in [json!([]), json!([fill("add", 1.0, 1.0, 1)]), json!([fill("entry", 1.0, 1.0, 1), fill("entry", 1.0, 1.0, 2)]), json!([fill("entry", 1.0, 1.0, 5), fill("take", 2.0, 1.0, 4)]), json!([fill("entry", 1.0, 1.0, 1), fill("take", 2.0, 1.1, 4)])] {
+            assert!(told(wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn what_a_trade_risks_counts_all_that_was_put_in() {
+        let once = [Fill::new("entry", 100.0, 1.0, 0, None)];
+        let twice = [once[0].clone(), Fill::new("add", 90.0, 1.0, 1, None)];
+        assert_eq!(risked(Side::Long, 100.0, 80.0, 1.0, &[], &once), 20.0);
+        assert_eq!(risked(Side::Long, 100.0, 80.0, 1.0, &[], &twice), 30.0, "two coins from 95 on average, fifteen each");
+        assert_eq!(risked(Side::Long, 100.0, 100.0, 1.0, &[], &twice), 0.0, "no stop, nothing to weigh it by");
+        let cut = [Leg { kind: LegKind::Cut, price: 90.0, share: 1.0 }];
+        assert_eq!(risked(Side::Long, 100.0, 80.0, 1.0, &cut, &twice), 20.0, "one cut at 90, one stopped at 80");
+    }
+
+    #[test]
+    fn legs_told_are_kept_where_they_fit_and_refused_where_not() {
+        let legs = |l: Value| legs_told(json!({ "legs": l }).as_object().unwrap(), 100.0, 90.0, 120.0);
+        let good = legs(json!([{ "kind": "take", "price": 110, "share": 0.5 }, { "kind": "cut", "price": 95, "share": 0.25 }, { "kind": "add", "price": 97, "share": 1 }])).ok().flatten().unwrap();
+        assert_eq!(good.iter().map(Leg::written).collect::<Vec<_>>().join("|"), "t,110,50|c,95,25|a,97,100", "as a drawing keeps them");
+        // And read back as what they were.
+        let style = json!({ "legs": "t,110,50|c,95,25|a,97,100" });
+        assert_eq!(legs_of(style.as_object().unwrap(), 100.0, 90.0, 120.0), good);
+        assert_eq!(legs(Value::Null).ok(), Some(None));
+        for wrong in [json!([{ "kind": "take", "price": 130, "share": 0.5 }]), json!([{ "kind": "cut", "price": 85, "share": 0.5 }]), json!([{ "kind": "take", "price": 110, "share": 0 }]), json!([{ "kind": "hold", "price": 110, "share": 1 }])] {
+            assert!(legs(wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn steps_told_by_hand_stay_when_the_plan_moves() {
+        let k = kept("closed", 1.0, Some(115.0), vec![Fill::new("entry", 100.0, 1.0, 10, None), Fill::new("add", 90.0, 1.0, 12, None), Fill::new("take", 110.0, 1.0, 15, None), Fill::new("take", 120.0, 1.0, 20, None)]);
+        let (fills, exit) = k.follow(true, 98.0, 2.0, 0, 99);
+        let fills: Vec<Fill> = serde_json::from_value(fills.unwrap()).unwrap();
+        assert_eq!(fills.iter().map(|f| (f.price, f.qty)).collect::<Vec<_>>(), [(98.0, 2.0), (90.0, 2.0), (110.0, 2.0), (120.0, 2.0)]);
+        assert_eq!(exit, None, "out where it was");
     }
 
     #[test]
@@ -1185,11 +2266,15 @@ mod tests {
         t.walk(&[bar(0, 101.0, 99.0), bar(MINUTE, 111.0, 104.0), bar(2 * MINUTE, 121.0, 108.0)]);
         assert_eq!(kinds(&t), vec![("entry", 100.0, 2.0), ("take", 110.0, 1.0), ("target", 120.0, 1.0)]);
         assert_eq!((t.status.as_str(), t.exit, t.closed_at), ("win", Some(115.0), Some(2 * MINUTE)), "the exit is the average of the two");
-        // Half taken, then stopped: a loss by how it ended, nothing made in all.
+        // Half taken, then stopped: nothing made in all, so even, not a loss.
         let mut t = with_legs(trade(Side::Long, 100.0, 90.0, 120.0), 2.0, "t,110,50");
         t.walk(&[bar(0, 101.0, 99.0), bar(MINUTE, 111.0, 104.0), bar(2 * MINUTE, 105.0, 89.0)]);
         assert_eq!(kinds(&t), vec![("entry", 100.0, 2.0), ("take", 110.0, 1.0), ("stop", 90.0, 1.0)]);
-        assert_eq!((t.status.as_str(), Book::of(&t.fills).made(1.0)), ("loss", 0.0));
+        assert_eq!((t.status.as_str(), Book::of(&t.fills).made(1.0)), ("breakeven", 0.0));
+        // Most taken at the target's side, the rest stopped: it made money, a win.
+        let mut t = with_legs(trade(Side::Long, 100.0, 90.0, 120.0), 4.0, "t,115,75");
+        t.walk(&[bar(0, 101.0, 99.0), bar(MINUTE, 116.0, 104.0), bar(2 * MINUTE, 105.0, 89.0)]);
+        assert_eq!((t.status.as_str(), Book::of(&t.fills).made(1.0)), ("win", 35.0));
     }
 
     #[test]

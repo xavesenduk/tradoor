@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
 /* The strategy tester under a chart: loaded with it, never with the page. */
 .bt { position: relative; display: flex; flex-direction: column; flex: none; min-height: 140px; max-height: 85vh; border-top: 1px solid var(--border); background: var(--surface); font-size: .6875rem; container-type: inline-size; }
 .bt-grip { position: absolute; z-index: 2; top: -3px; left: 0; right: 0; height: 6px; cursor: ns-resize; touch-action: none; }
@@ -11,10 +14,8 @@
 .bt-head .spacer { flex: 1; }
 .bt-head .iconbtn { height: 22px; }
 .bt-head .iconbtn.on { color: var(--primary); }
-.bt-tabs { display: flex; flex: 0 0 22px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
-.bt-tabs button { flex: none; padding: 0 10px; color: var(--dim); border-bottom: 2px solid transparent; }
-.bt-tabs button:hover { color: var(--text); }
-.bt-tabs button.on { color: var(--text); border-bottom-color: var(--primary); }
+.bt-tabs { padding: 0; }
+.bt-tabs > button { padding: 3px 10px 2px; }
 .bt-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
 .bt-empty { margin: 12px 4px; color: var(--muted); }
 .bt .linkbtn { padding: 0; color: var(--info); text-decoration: underline; text-underline-offset: 2px; }
@@ -85,11 +86,11 @@
 .bt-step-head b { font-size: .75rem; font-weight: 600; color: var(--text); }
 .bt-step-mark { flex: none; width: 6px; height: 6px; background: var(--primary); transform: rotate(45deg); align-self: center; margin: 0 2px; }
 .bt-chips { display: inline-flex; flex-wrap: wrap; gap: 3px; }
-.bt-chips button { height: 20px; padding: 0 8px; border: 1px solid var(--border); color: var(--muted); }
+.bt-chips button { height: 20px; text-box: trim-both cap alphabetic; padding: 0 8px; border: 1px solid var(--border); color: var(--muted); }
 .bt-chips button:hover { color: var(--text); border-color: var(--muted); }
 .bt-chips button.on { border-color: var(--primary); color: var(--text); background: color-mix(in oklab, var(--primary) 12%, transparent); }
 .bt-templates { display: flex; flex-wrap: wrap; gap: 4px; }
-.bt-template { height: 22px; padding: 0 9px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.bt-template { height: 22px; text-box: trim-both cap alphabetic; padding: 0 9px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
 .bt-template:hover { border-color: var(--primary); }
 .bt-say { margin: 6px 0 3px; color: var(--text); font-weight: 600; }
 .bt-rules { margin-bottom: 4px; padding: 0; border: 0; }

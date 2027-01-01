@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A pattern from the Signal panel as the chart draws it, and opening one on
  * the chart the panel drives — at the pattern's own length, with it drawn —

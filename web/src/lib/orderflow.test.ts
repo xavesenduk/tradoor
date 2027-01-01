@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 /** The order book kept from snapshots and changes, and trades read for the DOM and tape. */
 import { assert, assertAlmostEquals, assertEquals } from 'jsr:@std/assert@1';
 import type { BookMsg } from '../engine/streams.ts';
-import { bestAsk, bestBid, Book, BookSync, coinsPerContract, Prints, recentGroups, Tally, tickOf } from './orderflow.ts';
+import { bestAsk, bestBid, Book, BookSync, coinsPerContract, contractSize, contractSizeSurely, Prints, recentGroups, Side, Tally, tickOf } from './orderflow.ts';
 
 const change = (bids: [number, number][], asks: [number, number][], seq: Partial<BookMsg> = {}): BookMsg => ({ kind: 'book', reset: false, bids, asks, ...seq });
 
@@ -84,10 +87,14 @@ Deno.test('only the best levels are kept where the exchange tells of no more', (
 });
 
 Deno.test('the tick is the least gap among the best levels', () => {
-  const side = (...p: number[]) => new Map(p.map((x) => [x, 1]));
-  assertEquals(tickOf(side(80426.5, 80426.4, 80426.1), side(80426.6, 80427)), 0.1);
-  assertEquals(tickOf(side(80519, 80518, 80516), side(80520)), 1);
-  assertEquals(tickOf(new Map(), new Map()), 0);
+  const side = (bids: boolean, ...p: number[]) => {
+    const s = new Side(bids);
+    for (const x of p) s.set(x, 1);
+    return s;
+  };
+  assertEquals(tickOf(side(true, 80426.5, 80426.4, 80426.1), side(false, 80426.6, 80427)), 0.1);
+  assertEquals(tickOf(side(true, 80519, 80518, 80516), side(false, 80520)), 1);
+  assertEquals(tickOf(side(true), side(false)), 0);
 });
 
 Deno.test('trades sharing a time and side are one order; the filter judges the order', () => {
@@ -133,6 +140,29 @@ Deno.test('a tally counts by price, filtered by order, and forgets what is clear
   assertEquals([tally.sold.size, tally.volume], [0, 0]);
 });
 
+Deno.test('recorded minutes stand under the trades held, none counted twice', () => {
+  const prints = new Prints(64);
+  prints.push(119_000, 101, 1, true);
+  prints.push(121_000, 101, 2, true);
+  const tally = new Tally(0, 60_000);
+  tally.read(prints);
+  assertEquals(tally.volume, 3);
+  const minutes = [{ at: 0, levels: [[90, 9, 9]] as [number, number, number][] }, { at: 60_000, levels: [[100, 1, 3], [101, 1, 0]] as [number, number, number][] }];
+  tally.load({ minutes, until: 120_000 }, prints);
+  assertEquals([...tally.bought], [[100, 1], [101, 3]], 'the trade at 119 s is in the minute the server has');
+  assertEquals([...tally.sold], [[100, 3]], 'and a minute before the start is left out');
+  assertEquals([tally.volume, tally.delta, tally.value, tally.high, tally.low], [7, 1, 703, 101, 100]);
+  prints.push(122_000, 102, 1, false);
+  tally.read(prints);
+  assertEquals([tally.volume, tally.high], [8, 102], 'live from there');
+  tally.clear('below', 101, 130_000);
+  tally.restart(prints);
+  assert(!tally.bought.has(100), 'a level cleared stays cleared');
+  tally.clear('all', 0, 140_000);
+  tally.restart(prints);
+  assertEquals([tally.volume, tally.value], [0, 0], 'and so does a whole one');
+});
+
 Deno.test('pulls show from the last clear', () => {
   const book = new Book();
   book.reset({ bids: [[100, 5]], asks: [], last: undefined });
@@ -170,4 +200,40 @@ Deno.test('the coins in a contract, however each exchange says it', () => {
   assertEquals(coinsPerContract('htx-perp', { data: [{ amount: 0, vol: 0 }] }), 1, 'a bar nothing traded in says neither');
   assertEquals(coinsPerContract('gate-perp', {}), 1);
   assertEquals(coinsPerContract('binance-perp', { quanto_multiplier: '0.5' }), 1, 'coins already');
+});
+
+Deno.test('a contract no exchange would tell the size of is asked for again, never taken for a coin', async () => {
+  const real = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (() => Promise.resolve(++asked < 4 ? new Response('', { status: 429 }) : Response.json({ data: [{ ctVal: '0.01' }] }))) as typeof fetch;
+  try {
+    assertEquals(await contractSize('okx-perp', 'XRP-USDT-SWAP').catch(() => 'not told'), 'not told');
+    assertEquals(await contractSizeSurely('okx-perp', 'XRP-USDT-SWAP', () => false, 1), 0.01);
+    assertEquals(asked, 4, 'once and once again after each refusal');
+    assertEquals([await contractSize('okx-perp', 'XRP-USDT-SWAP'), asked], [0.01, 4], 'kept once told');
+    asked = 0;
+    let waited = 0;
+    await contractSizeSurely('okx-perp', 'DOGE-USDT-SWAP', () => ++waited > 2, 1);
+    assertEquals(asked, 2, 'no more once nobody waits');
+    assertEquals(await contractSize('binance-perp', 'BTCUSDT'), 1, 'coins already, nothing to ask');
+    assertEquals([await contractSize('okx-perp', 'BTC-USDT-SWAP'), await contractSize('okx-perp', 'ETH-USDT-SWAP'), asked], [0.01, 0.1, 2], 'nor for what a first visit shows');
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+Deno.test('the best bid and ask are kept as levels change, and found again once the best goes', () => {
+  const b = new Book();
+  b.reset({ bids: [[100, 1], [99, 1]], asks: [[101, 1], [102, 1]], last: 1 });
+  // The best ask taken away, then a bid crossing what is left: the ask under it goes.
+  b.apply({ bids: [], asks: [[101, 0]], last: 2 }, 0);
+  b.apply({ bids: [[102.5, 3]], asks: [], last: 3 }, 0);
+  assertEquals([...b.asks.keys()], []);
+  assertEquals(bestBid(b.bids), 102.5);
+  // A new best ask above the bid stands.
+  b.apply({ bids: [], asks: [[103, 1]], last: 4 }, 0);
+  assertEquals([bestBid(b.bids), bestAsk(b.asks)], [102.5, 103]);
+  // The best bid gone: the next is found, and an ask at it is not crossed.
+  b.apply({ bids: [[102.5, 0]], asks: [[100.5, 1]], last: 5 }, 0);
+  assertEquals([bestBid(b.bids), bestAsk(b.asks)], [100, 100.5]);
 });

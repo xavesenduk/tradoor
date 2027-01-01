@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! tradoor-store — where history is kept.
 //!
 //! Files are the truth: `data/{venue}/{SYMBOL}/{base}/{period}.tdc.gz`, plus a
@@ -8,7 +11,7 @@
 mod data;
 mod db;
 
-pub use data::DataDir;
+pub use data::{DataDir, BASES};
 pub use db::{Db, TrackedMarket};
 
 #[derive(Debug, thiserror::Error)]

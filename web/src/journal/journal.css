@@ -1,0 +1,848 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+/* The journal's own look, read with its code: a page to read rather than a table, thirteen pixels and up, a colour only
+   where money or a side is told. Every colour is one of the theme's. What training shares is in styles.css. */
+
+/* The terminal's amber and blue are made for a dark page: on a light one, a deeper shade of each. */
+:root[data-light] :is(.journal, .dialog.tf) { --warn: color-mix(in oklab, #9a5b00, var(--text) 30%); --info: color-mix(in oklab, #0a5cad, var(--text) 25%); --even: var(--warn); }
+
+/* ---------------------------------------------------------------- controls */
+.jx-go, .jx-btn, .jc, .js-pick button, .jh-tag, .jh-badge, .jh-test, .sb-more, .sb-splits button, .jx-link, .jy-box, .tf-another { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+/* Every label sits on its capitals, in the exact middle of its box. */
+.jx-go > span, .jx-btn > span, .jc > span, .js-pick button > span, .jh-badge > span, .jh-tag > span, .jh-test > span, .jf-said > span, .sb-more > span, .sb-splits button > span, .jx-link > span, .jy-box > span, .tf-another > span, .journal:not(.training) h3, .tf h2, .tf h3, .jr-weeks button > .grow, .journal:not(.training) > .jr-head > .tab-strip > button > span, .journal:not(.training) > .jr-head > .jr-title, .jp-fold summary > span, .jt-sum dt, .jt-sum dd,
+.jy-share > header h2 > span, .jy-share > .picks > div > span:not(.also), .jy-picking > .all > span, .jy-picking > .count, .jy-net > *, .jy-figures :is(dt, dd), .jy-day > h2 > *, .leaf > * > *, .jy-where > :not(.jy-venue), .jy-venue > span, .jy-nums :is(dt, dd), .jy-which > button > span, .jy-name > :not(.jy-box, .jh-test), .jy-facts > span, .jy-setup > b, .jy-how, .jy-made > :is(b, small), .jy-ask > p > b, .jy-steps > span > span, .jy-line > :is(.at, .prices, .for, .fees), .jy-line > .share:not(:has(.jy-box)), .jy-line > .made:not(:has(.jh-badge)), .jy-line > .who > :not(.jy-box, .jh-test), .jy-fill > *,
+.jk-made, .jk-wd > span, .jk-week > span, .jk-fig, .jk-date, .jx-made > *, .jx-figures > div > *, .jx-sides > div > *, .jx-group > :is(.name, .of, .made), .jx-eq-y span, .jx-eq-x span, .jx-step > b, .jx-col > .of, .jx-col > .stand > b, .jy-sessions > button > *, .jx-zone > span,
+.sb-n, .sb-rest > span, .sb-row .sb-hint, .tf-where > b, .tf-market > b, .tf-step .way > span, .tf-step.names > span, .tf-step .tail > span, .tf-box > .name > span, .tf-box > small, .tf-sum > :is(p, b), .tf-sum :is(dt, dd), .tf-draw .plot > span, .tf-brief > :is(b, small), .tf-average { text-box: trim-both cap alphabetic; }
+/* The one thing to do, in the text's own colour as the terminal's main buttons are: the accent marks what is picked. */
+.jx-go { gap: 8px; min-height: 32px; padding: 0 14px; background: var(--text); color: var(--bg); font-size: .8125rem; }
+.jx-go:hover:not(:disabled) { background: color-mix(in oklab, var(--text), var(--primary) 30%); }
+.jx-go:disabled { opacity: 0.35; }
+.jx-btn { gap: 6px; min-height: 28px; padding: 0 10px; background: var(--surface-3); color: var(--muted); font-size: .75rem; }
+.jx-btn:hover:not(:disabled) { color: var(--text); }
+.jx-btn.sure { color: var(--bear); }
+.jx-btn.jr-delete.go { background: color-mix(in oklab, var(--surface), var(--bear) 22%); color: var(--text); }
+.jx-btn.jr-delete.go:hover:not(:disabled) { background: color-mix(in oklab, var(--surface), var(--bear) 38%); }
+.jx-btn:disabled { opacity: 0.4; }
+.jr-add .short { display: none; }
+.js-pick { display: inline-flex; flex: none; gap: 1px; }
+.js-pick button { min-height: 28px; padding: 0 10px; color: var(--muted); font-size: .75rem; }
+.js-pick button > .count { margin-left: 6px; }
+.js-pick button:hover { color: var(--text); }
+/* A thin line of the accent under what is picked: a block of it would shout among figures whose colours are money's. */
+.js-pick button.on { background: var(--surface-3); color: var(--text); box-shadow: inset 0 -2px 0 var(--primary); }
+/* How the list is seen: one of two, filled, as a switch is. */
+.js-pick.looks { gap: 0; padding: 3px; background: var(--surface-2); }
+.js-pick.looks button { min-height: 26px; padding: 0 14px; font-size: .8125rem; }
+.js-pick.looks button.on { background: var(--text); color: var(--bg); box-shadow: none; }
+.js-pick.wrap { display: flex; flex-wrap: wrap; gap: 4px; }
+.js-pick.wrap button { flex: 1 0 auto; min-height: 30px; background: var(--surface-3); }
+.js-pick.wrap button.on { background: var(--text); color: var(--bg); box-shadow: none; }
+/* What a size or a fee is said in: words alone, for they stand on the line of a box's name. */
+.js-pick.units { gap: 8px; }
+.js-pick.units button { position: relative; min-height: 0; padding: 0; color: var(--dim); font-size: .8125rem; }
+.js-pick.units button::before { content: ''; position: absolute; inset: -8px -4px; }
+.js-pick.units button.on { background: none; color: var(--text); box-shadow: none; }
+/* As the strategy cards of a position's settings are (styles.css): the sketch over its name in a thin round edge. */
+.jc { --c: var(--primary); gap: 6px; min-height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; color: var(--muted); font-size: .75rem; }
+.jc svg { flex: none; width: 40px; height: 24px; color: var(--dim); }
+.jc:hover { color: var(--text); border-color: color-mix(in oklab, var(--primary) 50%, var(--border)); }
+.jc:hover svg, .jc.on svg { color: var(--text); }
+.jc.on { background: color-mix(in oklab, var(--c) 10%, transparent); color: var(--text); border-color: var(--c); }
+.jc.good { --c: var(--bull); }
+.jc.slip { --c: var(--even); }
+/* Which way a trade went, and that it came to nothing: a word in a box of its colour. */
+.jy-box { flex: none; min-width: 52px; height: 20px; padding: 0 8px; font-size: .75rem; }
+.jy-box.long { background: color-mix(in oklab, var(--surface), var(--bull) 17%); color: var(--bull); }
+.jy-box.short { background: color-mix(in oklab, var(--surface), var(--bear) 22%); color: var(--bear); }
+.jy-box.even { background: color-mix(in oklab, var(--surface), var(--even) 20%); color: var(--even); }
+.jh-badge, .jh-test { flex: none; height: 20px; padding: 0 7px; background: var(--surface-3); color: var(--muted); font-size: .75rem; }
+.jh-badge.open { background: color-mix(in oklab, var(--surface), var(--info) 18%); color: var(--info); }
+.jh-test { background: color-mix(in oklab, var(--surface), var(--warn) 14%); color: var(--warn); }
+.jh-none { margin: 0; padding: 60px 12px; text-align: center; }
+/* Letters in a box one types in cannot be trimmed to their capitals: --lift is how far above the middle this
+   browser and font draw them (lift.ts), and the paddings take it back. The lines' heights are even, as the boxes'
+   are, for the letters are drawn on whole pixels. */
+.jr-in { --up: var(--lift-f, 0px); min-width: 0; padding: calc(3px + var(--up)) 10px calc(3px - var(--up)); font: inherit; font-size: .8125rem; line-height: 1rem; color: var(--text); background: var(--bg); border: 1px solid var(--border); outline: none; }
+.jr-in:focus { border-color: var(--primary); }
+.jr-in:disabled { color: var(--dim); }
+.jr-in::placeholder { color: var(--dim); }
+.tf-step .price::placeholder { font-size: .75rem; }
+textarea.jr-in { resize: vertical; line-height: 1.5; }
+.jd-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.jd-field .jr-in { width: 100%; min-height: 34px; }
+.jd-label { overflow: hidden; color: var(--muted); font-size: .75rem; white-space: nowrap; text-overflow: ellipsis; }
+.jd-hint { margin: 0; font-size: .75rem; line-height: 1.45; }
+.jd-error { margin: 0; font-size: .75rem; line-height: 1.45; }
+.journal:not(.training) h3, .tf h3 { margin: 0; color: var(--muted); font-size: .8125rem; font-weight: 400; }
+.journal h3 > span { margin-left: 8px; color: var(--dim); font-size: .75rem; }
+.jx-link { min-height: 20px; color: var(--muted); font-size: .75rem; }
+.jx-link:hover { color: var(--primary); }
+
+/* The pages, and the way out. */
+.journal:not(.training) > .jr-head { gap: 20px; min-height: 48px; padding: 0 12px 0 20px; font-size: .8125rem; }
+.journal:not(.training) > .jr-head > .tab-strip { gap: 20px; }
+.journal:not(.training) > .jr-head > .tab-strip > button { padding: 0; border: 0; font-size: .8125rem; }
+/* The line under the page shown takes no height, or its name would stand higher than what is beside it. */
+.journal:not(.training) > .jr-head > .tab-strip > button.on { box-shadow: inset 0 -2px 0 var(--primary); }
+.journal:not(.training) > .jr-head > .iconbtn { align-self: stretch; min-width: 36px; margin-left: -8px; }
+.jr-head .jr-add { min-height: 30px; }
+/* Its height is what the figures beside the trades take, which stay while those go by. */
+.journal:not(.training) > .jr-body { container: page / size; }
+.jr-first h2 { margin: 0 0 8px; color: var(--text); font-size: .875rem; font-weight: 600; }
+.jr-first p { margin: 0; }
+.jr-first ul { margin: 8px 0 18px; padding-left: 18px; color: var(--text); line-height: 1.9; }
+
+/* ---------------------------------------------------------------- the diary */
+.jy { display: grid; grid-template-columns: 328px minmax(0, 1fr); align-items: start; min-height: 100%; font-size: .8125rem; }
+.jy-rail { position: sticky; top: 0; display: flex; flex-direction: column; gap: 21px; height: 100cqh; padding: 24px 24px 20px; border-right: 1px solid var(--border); background: var(--surface); overflow-y: auto; scrollbar-width: none; }
+.jy-rail > * { flex: none; }
+.jy-net { display: grid; gap: 18px; container-type: inline-size; }
+.jy-net > span { color: var(--muted); }
+/* As large as fits, a sum of any length on one line. */
+.jy-net > b, .jx-made > b { font-size: min(2.75rem, calc(100cqi / (var(--n) * 0.61))); font-weight: 400; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; }
+.jy-curve { position: relative; height: 64px; margin: 4px 5px 0 0; }
+.jv-svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.jv-svg .up { stop-color: var(--bull); }
+.jv-svg .down { stop-color: var(--bear); }
+.jv-line { fill: none; stroke: var(--bull); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.jv-line.down { stroke: var(--bear); }
+.jv-grid { stroke: var(--grid); stroke-width: 1; }
+.jv-grid.zero { stroke: var(--border); }
+.jv-dot { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--bull); box-shadow: 0 0 0 4px color-mix(in oklab, transparent, var(--bull) 24%); transform: translate(-50%, -50%); pointer-events: none; }
+.jv-dot.down { background: var(--bear); box-shadow: 0 0 0 4px color-mix(in oklab, transparent, var(--bear) 28%); }
+.jy-figures { display: grid; gap: 17px; margin: 0; }
+.jy-figures > div { display: flex; justify-content: space-between; gap: 12px; }
+.jy-figures dt { color: var(--muted); }
+.jy-figures dd { margin: 0; white-space: nowrap; }
+.jy-figures dd.bull { color: var(--bull); }
+.jy-figures dd.bear { color: var(--bear); }
+/* What the trades entered in each session made, four side by side. */
+.jy-sessions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; }
+.jy-sessions > button { display: grid; justify-items: center; gap: 10px; padding: 10px 0; background: var(--surface-2); }
+.jy-sessions > .wide { grid-column: 1 / -1; grid-auto-flow: column; justify-content: space-between; align-items: center; padding: 10px 12px; }
+.jy-sessions > button > span { color: var(--muted); font-size: .75rem; white-space: nowrap; }
+.jy-sessions > button > b { font-weight: 400; white-space: nowrap; }
+.jy-sessions > button:disabled { opacity: 1; cursor: default; }
+.jy-sessions > button:disabled > * { color: var(--dim); }
+.jy-sessions > button[aria-pressed='true'] { box-shadow: 0 0 0 2px var(--text); }
+.jy-sessions > button:not(:disabled, [aria-pressed='true']):hover { box-shadow: inset 0 0 0 1px var(--primary); }
+/* At the foot of the rail whatever its height: on a low window the rest passes under it. */
+.jx-go.jy-todo { position: sticky; bottom: 0; justify-content: space-between; min-height: 42px; margin-top: auto; box-shadow: 0 24px 0 var(--surface), 0 -12px 12px var(--surface); }
+.jy-todo svg { transform: rotate(-90deg); }
+
+.jy-feed { width: 100%; max-width: 1260px; margin-inline: auto; padding: 20px 40px 40px; }
+.jy-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.jy-bar > .looks { order: 3; }
+.jy-which { position: relative; }
+.jy-which > button { display: flex; max-width: 100%; white-space: nowrap; align-items: center; gap: 9px; min-height: 32px; color: var(--muted); }
+.jy-which > button:is(:hover, [aria-expanded='true']) { color: var(--text); }
+.jy-which > button > span { min-width: 0; overflow-x: clip; text-overflow: ellipsis; }
+.jy-which > button svg { transition: transform 0.12s; }
+.jy-which > button[aria-expanded='true'] svg { transform: rotate(180deg); }
+.jy-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 8; display: grid; gap: 20px; width: 356px; padding: 18px 16px 16px; border: 1px solid var(--border); background: var(--surface); box-shadow: 0 16px 48px #000a; }
+.jy-menu > div { display: grid; gap: 12px; }
+.jy-menu > div:first-child > .js-pick { display: grid; grid-template-columns: repeat(3, 1fr); }
+.jt-search { display: flex; align-items: center; gap: 8px; width: 190px; min-height: 32px; margin-left: auto; padding: 0 10px; background: var(--surface-2); color: var(--dim); }
+.jt-search:focus-within { box-shadow: inset 0 0 0 1px var(--primary); }
+.jt-search input { --up: var(--lift-f, 0px); flex: 1; min-width: 0; padding: calc(3px + var(--up)) 0 calc(3px - var(--up)); color: var(--text); font-size: .8125rem; line-height: 1rem; background: none; border: 0; outline: none; }
+.jy-day > h2 { display: flex; justify-content: space-between; gap: 16px; margin: 0; padding: 26px 0 16px; color: var(--text); font-size: .9375rem; font-weight: 400; }
+.jy-day > h2 > b { font-weight: 400; white-space: nowrap; }
+
+/* Trades being picked: what is picked stays over the list, and each trade is one press to tick or not. */
+.jy-picking { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: 10px; margin-top: 16px; padding: 8px 12px 8px 16px; background: var(--surface-3); }
+.jy-picking > .all { display: flex; align-items: center; gap: 12px; min-height: 28px; color: var(--text); white-space: nowrap; }
+.jy-picking > .count { margin: 0 auto 0 6px; color: var(--muted); white-space: nowrap; }
+.jy-box-tick { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; border: 1px solid var(--dim); border-radius: 3px; background: var(--bg); color: var(--bg); }
+.jy-box-tick.on { border-color: var(--primary); background: var(--primary); }
+.jy-box-tick > b { width: 8px; height: 2px; background: var(--bg); }
+:is(.jy-tick, .jy-picking > .all):hover > .jy-box-tick:not(.on) { border-color: var(--text); }
+.jy-tick { position: absolute; inset: 0; z-index: 1; display: flex; align-items: center; padding-left: 16px; cursor: pointer; }
+.jy-feed.picking .jy-slot > :is(.jy-card, .jy-line) { padding-left: 50px; }
+.jy-slot.ticked { background: color-mix(in oklab, var(--surface), var(--primary) 9%); }
+.dialog.jy-sure { max-width: 460px; gap: 14px; padding: 24px; }
+.jy-sure > :is(h2, p) { margin: 0; font-size: .875rem; font-weight: 400; line-height: 1.55; }
+.jy-sure > h2 { color: var(--text); font-size: 1.0625rem; line-height: 1.35; }
+.jy-sure > footer { justify-content: flex-end; gap: 10px; margin-top: 8px; padding: 0; border: 0; background: none; }
+.jy-sure > footer > .jx-btn { min-height: 34px; padding: 0 16px; font-size: .8125rem; }
+
+/* A phone has no room for these words: Select is its box ticked, Cancel a cross. */
+.jy-select > .jy-box-tick, .jy-picking > .done > svg { display: none; }
+@media (max-width: 700px) {
+  .jy-select > .jy-box-tick, .jy-picking > .done > svg { display: inline-flex; }
+  .jy-select > .jy-box-tick { border-color: currentcolor; background: none; color: inherit; }
+  .jy-select > span, .jy-picking > .done > span { display: none; }
+  .jy-bar > .jx-btn.jy-select, .jy-picking > .jx-btn.done { order: 4; min-width: 38px; padding: 0; }
+  .jy-picking { margin: 14px 0 0; }
+  .jy-feed.picking .jy-name > .jy-venue { display: none; }
+}
+
+/* A picture to share: seen as it will be, what stands on it picked under it. */
+.dialog.jy-share { max-width: 820px; max-height: 88vh; max-height: 88dvh; overflow-y: auto; font-size: .8125rem; }
+.jy-share > header { justify-content: space-between; min-height: 48px; padding: 0 10px 0 20px; background: none; }
+.jy-share > header h2 { margin: 0; color: var(--text); font-size: .9375rem; font-weight: 400; }
+.jy-share > canvas { display: block; flex: none; width: 100%; height: auto; border-bottom: 1px solid var(--border); }
+.jy-share > .picks { display: grid; gap: 16px; padding: 20px; }
+.jy-share > .picks > div { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: center; justify-items: start; gap: 12px; color: var(--muted); }
+.jy-share .also { display: flex; flex-wrap: wrap; gap: 8px; }
+.jy-share .also .jc { width: auto; min-width: 76px; min-height: 32px; }
+.jy-share > footer { justify-content: flex-end; gap: 10px; padding: 0 20px 20px; border: 0; background: none; }
+.jy-share > footer .jx-btn { min-height: 32px; padding: 0 14px; font-size: .8125rem; }
+.jy-share > .sketch { color: var(--muted); }
+.jx-when { display: flex; align-items: flex-start; gap: 14px; }
+/* Which week, month or year, under what is picked, so its name coming and going moves nothing beside it. */
+.jx-period { display: grid; justify-items: end; gap: 10px; }
+.jx-step { display: flex; align-items: center; }
+.jx-step > b { min-width: 148px; color: var(--text); font-weight: 400; text-align: center; white-space: nowrap; }
+.jx-step > .iconbtn { min-width: 28px; height: 28px; }
+.jx-step > .iconbtn:disabled { opacity: 0.25; }
+.jx-step > .prev svg { transform: rotate(90deg); }
+.jx-step > .next svg { transform: rotate(-90deg); }
+.jy-menu .jx-period { justify-items: stretch; }
+.jy-menu .jx-step { justify-content: space-between; }
+
+/* A trade's place, the trade itself in it while it is in sight. */
+.jy-slot { position: relative; background: var(--surface); scroll-margin: 12px 0; }
+.jy-slot { margin-bottom: 8px; }
+.jy-slot.thin:has(+ .thin) { margin-bottom: 1px; }
+.jy-slot.open { background: var(--surface-2); }
+.jy-card { display: grid; grid-template-columns: 300px minmax(0, 1fr) minmax(96px, auto); align-items: center; gap: 26px; padding: 12px 22px 12px 12px; cursor: pointer; }
+.jy-slot:not(.open) > .jy-card:hover { background: color-mix(in oklab, var(--surface), var(--surface-2) 70%); }
+.jy-chart { display: block; max-width: 100%; background: var(--bg); }
+.jy-chart path { fill: none; stroke-width: 1; stroke-linejoin: round; stroke-linecap: round; }
+.jy-chart { --c: var(--text); }
+.jy-chart.win { --c: var(--bull); }
+.jy-chart.loss { --c: var(--bear); }
+.jy-chart.even { --c: var(--even); }
+.jy-chart .zone { fill: color-mix(in oklab, transparent, var(--c) 14%); stroke: none; }
+.jy-chart.open .zone { fill: color-mix(in oklab, transparent, var(--c) 7%); }
+.jy-chart .entry { stroke: var(--dim); stroke-dasharray: 1 5; }
+.jy-chart .stop, .jy-chart .target { stroke: var(--bear); stroke-dasharray: 5 5; stroke-linecap: butt; opacity: 0.7; }
+.jy-chart .target { stroke: var(--bull); }
+.jy-chart .round { stroke: var(--dim); stroke-width: 1.5; opacity: 0.6; }
+.jy-chart .held { stroke: var(--c); stroke-width: 2; }
+/* No prices of that time: straight from step to step, and drawn so that it does not pass for the price's own way. */
+.jy-chart.bare .held { stroke-dasharray: 2 6; }
+div.jy-chart { display: flex; align-items: center; justify-content: center; width: 100%; height: 124px; color: var(--dim); font-size: .75rem; }
+.jy-chart circle { fill: var(--text); stroke: var(--bg); stroke-width: 2; }
+.jy-about { display: grid; gap: 14px; min-width: 0; }
+.jy-name { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 22px; color: var(--muted); text-align: left; }
+.jy-name .jy-box { height: 22px; }
+.jy-name > b { min-width: 0; overflow-x: clip; color: var(--text); font-size: 1.0625rem; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.jy-name > .jy-venue { font-size: .75rem; }
+.jy-venue { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.jy-venue > span { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.jy-facts { display: flex; flex-wrap: wrap; gap: 11px 22px; margin: 0; color: var(--muted); }
+.jy-facts > span { white-space: nowrap; }
+/* The session, last and only where it fits whole: with no room left it falls under the first line of its own box, out of sight. */
+.jy-facts > .when { display: flex; flex: 1 1 0; flex-wrap: wrap; row-gap: 20px; min-width: 0; height: calc(1cap + 10px); margin: -5px 0 -5px -22px; padding: 5px 0; overflow: clip; }
+.jy-facts > .when::before { content: ''; flex: none; width: 22px; height: 1cap; }
+.jy-facts > .when > span { text-box: trim-both cap alphabetic; }
+.jy-said { display: flex; align-items: center; gap: 16px; min-width: 0; min-height: 24px; margin: 0; }
+.jy-setup { display: inline-flex; flex: none; align-items: center; gap: 9px; }
+.jy-setup svg { width: 38px; height: 23px; color: var(--muted); }
+.jy-setup svg.icon { width: 13px; height: 13px; }
+.jy-setup > b { font-weight: 400; white-space: nowrap; }
+.jy-how { flex: none; color: var(--muted); white-space: nowrap; }
+.jy-how.good { color: var(--bull); }
+.jy-how.slip { color: var(--even); }
+.jy-note { min-width: 0; overflow: hidden; color: var(--dim); text-overflow: ellipsis; white-space: nowrap; }
+.jy-ask { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.jy-ask > p { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 0; }
+.jy-ask > p > b { overflow-x: clip; color: var(--text); font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.jy-steps { display: flex; flex: none; gap: 12px; color: var(--dim); font-size: .75rem; }
+.jy-steps > span { display: flex; align-items: center; gap: 5px; }
+.jy-steps i { width: 7px; height: 7px; border: 1px solid var(--dim); border-radius: 50%; }
+.jy-steps .done { color: var(--bull); }
+/* Of one size whatever the question, so that the second takes the first's place and nothing moves. */
+.jy-chips { display: grid; grid-template-columns: repeat(6, minmax(0, 88px)); gap: 5px; }
+.jy-chips .jc { flex-direction: column; min-width: 0; min-height: 50px; padding: 4px 2px; line-height: 1.2; text-align: center; white-space: normal; }
+.jy-chips .jc > span { max-width: 100%; overflow-wrap: anywhere; text-wrap: balance; }
+.jy-made { display: grid; justify-items: end; gap: 14px; text-align: right; }
+.jy-made > b { color: var(--text); font-size: 1.5rem; font-weight: 400; line-height: 1; white-space: nowrap; }
+.jy-made > small { color: var(--muted); font-size: .75rem; }
+:is(.jy-card, .jy-line).win :is(.jy-made > b, .made) { color: var(--bull); }
+:is(.jy-card, .jy-line).loss :is(.jy-made > b, .made) { color: var(--bear); }
+:is(.jy-card, .jy-line).even :is(.jy-made > b, .made) { color: var(--even); }
+:is(.jy-card, .jy-line).cancelled { opacity: 0.55; }
+
+/* The same on a thin line, every column as wide on each. */
+.jy-line { display: grid; grid-template-columns: 42px minmax(168px, 1.2fr) 178px 54px minmax(60px, 2fr) 92px 92px 92px; align-items: center; gap: 16px; width: 100%; height: 44px; padding: 0 22px 0 16px; color: var(--muted); text-align: left; white-space: nowrap; }
+.jy-line:hover { background: var(--surface-2); }
+.jy-line > .who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.jy-line > .who > b { min-width: 0; overflow-x: clip; color: var(--text); font-weight: 400; text-overflow: ellipsis; }
+.jy-line > :is(.prices, .fees) { overflow-x: clip; text-overflow: ellipsis; }
+.jy-line > .prices { color: var(--text); }
+.jy-line > :is(.fees, .share, .made) { justify-self: end; }
+.jy-line > .made { color: var(--text); font-size: .9375rem; }
+/* What does not fit goes to a line that is not seen: a name is read whole or not at all. */
+.jy-line > .said { display: flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 8px 14px; min-width: 0; height: 22px; overflow: hidden; color: var(--text); }
+.jy-line > .said::before { content: ''; width: 0; height: 22px; margin-right: -14px; }
+.jy-line .jy-setup svg { width: 30px; height: 18px; }
+.jy-line .jy-setup svg.icon { width: 13px; height: 13px; }
+.jy-line .jy-note { line-height: 22px; }
+.jy-line .jy-fill > b { overflow-x: clip; text-overflow: ellipsis; }
+.jy-line > .said > *, .jy-line .jy-fill > b { max-width: 100%; }
+.jy-fill { display: contents; }
+.jy-fill > b { color: var(--text); font-weight: 400; text-decoration: underline; text-decoration-color: var(--dim); text-decoration-thickness: 1px; text-underline-offset: 5px; }
+.jy-fill > span { color: var(--dim); }
+/* Where the two do not fit side by side, the setup's sketch stands for its name, so that what is missing is told. */
+.jy-line:not(.phone) > .said { container-type: inline-size; }
+@container (max-width: 210px) { .jy-setup:has(~ .jy-fill) > b { display: none; } }
+/* Were there no room for even that, `Fill in` is the one that stays. */
+.jy-line > .said::before { order: -2; }
+.jy-line .jy-fill > b { order: -1; }
+@container (min-width: 124px) { .jy-line .jy-fill > b { order: 0; } }
+.jy-line:hover .jy-fill > b { color: var(--primary); text-decoration-color: currentcolor; }
+/* Less wide, how long it was held is left to the card, so that what is missing is still told. */
+@media (min-width: 1321px) and (max-width: 1430px) {
+  .jy-line { grid-template-columns: 42px minmax(168px, 1.2fr) 178px minmax(60px, 2fr) 92px 92px 92px; }
+  .jy-line > .for { display: none; }
+}
+@media (max-width: 1340px) {
+  .jy { grid-template-columns: 296px minmax(0, 1fr); }
+  .jy-rail { padding-inline: 20px; }
+  .jy-feed { padding-inline: 24px; }
+  .jy-card { gap: 20px; padding-right: 18px; }
+}
+@media (max-width: 1320px) {
+  .jy-line { grid-template-columns: 42px minmax(168px, 1.2fr) 178px minmax(60px, 2fr) 92px 92px; }
+  .jy-line > :is(.for, .share) { display: none; }
+}
+@media (max-width: 1170px) {
+  .jy-line { grid-template-columns: 42px minmax(168px, 1.2fr) minmax(60px, 1fr) 92px; }
+  .jy-line > :is(.prices, .fees) { display: none; }
+}
+@media (max-width: 1040px) {
+  .jy { grid-template-columns: 248px minmax(0, 1fr); }
+  .jy-card { grid-template-columns: minmax(0, 1fr) minmax(96px, auto); }
+  .jk.small .jk-head { gap: 8px; }
+  .jk.small .jk-turn { margin-inline: -6px auto; }
+  .jy-card > .jy-about { grid-column: 1 / -1; grid-row: 2; padding: 0 6px 4px; }
+}
+@media (max-width: 820px) { .jy-line { gap: 10px; padding: 0 12px; } }
+
+/* ---------------------------------------------------------------- what opens under one */
+.jp { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 36px; padding: 16px 22px 24px 12px; }
+.jp-tell, .jp-rest { display: flex; flex-direction: column; gap: 26px; min-width: 0; }
+.jp-part { display: flex; flex-direction: column; gap: 16px; }
+.jp-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 20px; margin: 0; }
+.jp-facts > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.jp-facts dt { overflow: hidden; color: var(--muted); font-size: .75rem; white-space: nowrap; text-overflow: ellipsis; }
+.jp-facts dd { margin: 0; overflow: hidden; color: var(--text); white-space: nowrap; text-overflow: ellipsis; }
+.jp-facts dd.bull { color: var(--bull); }
+.jp-facts dd.bear { color: var(--bear); }
+.jp-do { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+.jp-fills { display: grid; grid-template-columns: minmax(0, 1.2fr) auto auto auto auto; margin: 0; padding: 0; font-size: .75rem; list-style: none; }
+.jp-fills li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; gap: 0 12px; min-height: 30px; border-top: 1px solid var(--border); }
+.jp-fills li > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.jp-fills li > :not(:first-child) { text-align: right; }
+.jp-fills .bull { color: var(--bull); }
+.jp-fills .bear { color: var(--bear); }
+.jn { display: flex; flex-direction: column; gap: 14px; }
+/* The button on a line of its own: its words change with the share, and beside the slider they moved it from under the pointer. */
+.jn-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); align-items: start; gap: 8px 14px; }
+.jn-row .jd-field { min-height: 76px; }
+.jn-row .jx-go { grid-column: 1 / -1; justify-self: end; min-width: 150px; }
+.jd-field .om-slide { flex: none; min-width: 0; margin: 3px 7px 0; }
+.sb-unit { display: flex; align-items: center; justify-content: space-between; height: 1lh; overflow: visible; }
+.jf { display: flex; flex-direction: column; gap: 24px; }
+.jf-ask { display: flex; flex-direction: column; gap: 13px; }
+/* Even columns, every button of one size whatever its name in the page's language: a long one takes two lines, and its row's height is all rows'. */
+.jf-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); grid-auto-rows: 1fr; gap: 5px; }
+.jf-chips .jc { min-width: 0; min-height: 34px; padding: 7px 6px; line-height: 1.25; text-align: center; white-space: normal; }
+.jf-chips .jc > span { min-width: 0; max-width: 100%; overflow-wrap: break-word; text-wrap: balance; }
+/* One's own name for a setup can be any length. */
+.jf-chips .own > span, .jy-chips .own > span { overflow-x: clip; white-space: nowrap; text-overflow: ellipsis; }
+.jf-chips.setups { grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); }
+.jf-chips.setups .jc { flex-direction: column; gap: 9px; min-height: 60px; padding-inline: 2px; }
+.jy-chips .jc svg { width: 36px; height: 21px; }
+:is(.jf-chips, .jy-chips) .jc svg.icon { width: 14px; height: 14px; }
+.jf-own { grid-column: 1 / -1; min-height: 34px; width: 100%; }
+.jf-notes { width: 100%; min-height: 84px; padding: 9px 11px; field-sizing: content; }
+.jf-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; }
+.jf-said { display: inline-flex; align-items: center; gap: 6px; color: var(--dim); font-size: .75rem; }
+.jf-said svg { color: var(--bull); }
+.jf-said.bad { color: var(--bear); }
+.jf-next svg { transform: rotate(-90deg); }
+.jp-fold summary { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .75rem; list-style: none; cursor: pointer; }
+.jp-fold summary::-webkit-details-marker { display: none; }
+.jp-fold summary:hover { color: var(--text); }
+.jp-fold summary svg { transform: rotate(-90deg); transition: transform 0.12s; }
+.jp-fold[open] summary svg { transform: none; }
+@media (max-width: 1040px) { .jp { grid-template-columns: minmax(0, 1fr); gap: 28px; padding-inline: 18px; } }
+
+/* ---------------------------------------------------------------- a month of days */
+.jk { min-width: 0; }
+.jk-head { display: flex; align-items: center; gap: 12px; min-height: 28px; }
+.jk .jk-month { color: var(--text); white-space: nowrap; }
+.jk-turn { display: flex; margin-inline: -4px auto; }
+.jk-turn .iconbtn { min-width: 24px; height: 24px; }
+.jk-turn .prev svg { transform: rotate(90deg); }
+.jk-turn .next svg { transform: rotate(-90deg); }
+.jk-made { white-space: nowrap; }
+.jk-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)) minmax(54px, auto); grid-template-rows: 30px; grid-auto-rows: minmax(52px, 1fr); gap: 3px; margin-top: 12px; }
+.jk-wd { display: flex; align-items: center; justify-content: center; min-width: 0; color: var(--dim); font-size: .75rem; }
+.jk-wd.wk, .jk-week { justify-content: flex-end; }
+.jk-day { position: relative; min-width: 0; background: var(--surface-2); font-size: .75rem; }
+.jk-day:disabled { opacity: 1; cursor: default; }
+.jk-day.blank { background: none; }
+.jk-day.up { background: color-mix(in oklab, var(--bull) calc(var(--s) * 100%), var(--bg)); }
+.jk-day.down { background: color-mix(in oklab, var(--bear) calc(var(--s) * 100%), var(--bg)); }
+.jk-day.today { box-shadow: inset 0 0 0 1px var(--muted); }
+.jk-day.on { box-shadow: 0 0 0 2px var(--text); z-index: 1; }
+.jk-day:not(:disabled, .on):hover { box-shadow: inset 0 0 0 1px var(--primary); }
+.jk-date { position: absolute; top: 8px; left: 8px; color: var(--dim); }
+.jk-day:is(.up, .down) .jk-date { color: var(--muted); }
+/* The day's own colour says which way it went: its figure stays readable on it. */
+.jk-fig { position: absolute; right: 8px; bottom: 9px; color: var(--text); white-space: nowrap; }
+.jk-week { display: flex; align-items: center; min-width: 0; white-space: nowrap; }
+.jk.small .jk-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: 26px; grid-auto-rows: 30px; margin-top: 6px; }
+.jk.small .jk-day { display: flex; align-items: center; justify-content: center; background: none; }
+.jk.small .jk-day.up { background: color-mix(in oklab, var(--bull) calc(var(--s) * 100%), var(--surface)); }
+.jk.small .jk-day.down { background: color-mix(in oklab, var(--bear) calc(var(--s) * 100%), var(--surface)); }
+.jk.small .jk-date { position: static; }
+.jk.small .jk-day:is(.up, .down) .jk-date { color: var(--text); }
+
+/* ---------------------------------------------------------------- the dashboard */
+/* One sheet, its parts told apart by a line: read from the top, what was made, five figures, the details. */
+.jx { display: flex; flex-direction: column; min-height: 100%; background: var(--surface); font-size: .8125rem; container: jx / inline-size; }
+.jx > * { border-bottom: 1px solid var(--border); }
+.jx > :last-child { border-bottom: 0; }
+.jx-hero { padding: 28px 24px 10px; }
+.jx-hero > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
+.jx-made { display: grid; flex: 1; gap: 19px; min-width: 0; container-type: inline-size; }
+.jx-made > :is(span, small) { color: var(--muted); font-size: .8125rem; }
+.jx-eq { display: grid; grid-template-columns: minmax(0, 1fr) 58px; grid-template-rows: clamp(190px, 30cqh, 340px) 30px; min-width: 0; margin-top: 14px; }
+.jx-eq-plot { position: relative; min-width: 0; outline-offset: 2px; touch-action: pan-y; cursor: crosshair; }
+.jx-eq-y, .jx-eq-x { position: relative; color: var(--dim); font-size: .75rem; }
+.jx-eq-y span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
+.jx-eq-x span { position: absolute; bottom: 8px; transform: translateX(-50%); white-space: nowrap; }
+.jx-cross { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--dim); pointer-events: none; }
+.jx-tip { position: absolute; top: 0; z-index: 2; display: flex; flex-direction: column; gap: 4px; margin-left: 12px; padding: 10px 12px; border: 1px solid var(--border); background: var(--surface-2); font-size: .75rem; white-space: nowrap; pointer-events: none; }
+.jx-tip.flip { margin-left: 0; transform: translateX(calc(-100% - 12px)); }
+.jx-tip b { font-size: .9375rem; font-weight: 400; }
+.jx-figures { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 0; }
+.jx-figures > div { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 15px; min-width: 0; padding: 22px 24px 21px; border-left: 1px solid var(--border); container-type: inline-size; }
+.jx-figures > :first-child { border-left: 0; }
+.jx-figures dt { overflow-x: clip; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.jx-figures dd { margin: 0; font-size: min(1.375rem, calc(100cqi / (var(--n) * 0.62))); line-height: 1; white-space: nowrap; }
+.jx-figures dd.bull { color: var(--bull); }
+.jx-figures dd.bear { color: var(--bear); }
+.jx-figures dd.sub { overflow-x: clip; color: var(--muted); font-size: .75rem; text-overflow: ellipsis; }
+.jx-parts { display: grid; flex: 1; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1fr); }
+.jx-parts > * { display: flex; flex-direction: column; min-width: 0; padding: 20px 24px 24px; border-left: 1px solid var(--border); }
+.jx-parts > :first-child { border-left: 0; }
+.jx-parts.two { flex: none; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+/* A period's parts: each from the line where nothing was made, up for a gain and down for a loss, its sum past its end. */
+.jx-cols { --said: 26px; display: flex; flex: 1; gap: 4px; min-height: 250px; }
+.jx-col { display: flex; flex: 1 1 0; flex-direction: column; gap: 14px; min-width: 0; padding: 0 0 6px; }
+.jx-col > .stand { position: relative; flex: 1; margin-top: var(--said); }
+.jx-cols.under .stand { margin-bottom: var(--said); }
+.jx-col > .stand::before { content: ''; position: absolute; inset: var(--zero) -2px auto; height: 1px; background: var(--border); }
+.jx-col i { position: absolute; inset-inline: 0; max-width: 76px; min-height: 2px; margin-inline: auto; opacity: 0.55; }
+.jx-col.up i { bottom: calc(100% - var(--zero)); background: var(--bull); }
+.jx-col.down i { top: var(--zero); background: var(--bear); }
+.jx-col.peak i, .jx-col:hover i, .jx-col:focus-visible i { opacity: 1; }
+.jx-col b { position: absolute; left: 50%; font-weight: 400; font-size: .75rem; white-space: nowrap; transform: translateX(-50%); }
+.jx-col.up b { bottom: calc(100% - var(--zero) + var(--h) + 9px); }
+.jx-col.down b { top: calc(var(--zero) + var(--h) + 9px); }
+.jx-col > .of { overflow-x: clip; color: var(--muted); font-size: .75rem; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+.jx-col:disabled { opacity: 1; cursor: default; }
+.jx-col:disabled > .of { color: var(--dim); }
+.jx-col:not(:disabled):hover > .of { color: var(--text); }
+.jx-col:focus-visible { outline: 1px solid var(--primary); outline-offset: 2px; }
+.jx-parts .jk-grid { flex: 1; max-height: 420px; }
+.jx-part > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; min-height: 28px; margin-bottom: 12px; }
+.jx .jx-part h3 { color: var(--text); white-space: nowrap; }
+/* The clock its hours are by, right beside its name. */
+.jx-zone { display: inline-flex; align-items: center; margin: 0 auto 0 -6px; color: var(--dim); font-size: .75rem; }
+.jx-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; padding: 10px 0 22px; }
+.jx-sides > div { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 14px; min-width: 0; }
+.jx-sides :is(span, small) { overflow-x: clip; color: var(--muted); font-size: .8125rem; text-overflow: ellipsis; white-space: nowrap; }
+.jx-sides small { font-size: .75rem; }
+.jx-sides b { font-size: 1.375rem; font-weight: 400; line-height: 1; white-space: nowrap; }
+.jx-sides + .jx-groups { border-top: 1px solid var(--border); }
+.jx-none { margin: 0; padding: 4px 0; line-height: 1.6; }
+/* The rows share what room there is, but a few do not stretch over all of it. Every bar starts at the one zero. */
+.jx-groups { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) minmax(64px, 1fr) auto; grid-auto-rows: minmax(max-content, 1fr); max-height: calc(var(--rows) * 68px); }
+.jx-group { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; grid-template-rows: auto auto; align-content: center; gap: 10px 16px; min-height: 46px; padding: 8px 0; text-align: left; }
+.jx-group:hover { background: var(--surface-2); box-shadow: -10px 0 0 var(--surface-2), 10px 0 0 var(--surface-2); }
+.jx-group:focus-visible { outline: 1px solid var(--primary); outline-offset: -1px; }
+.jx-group > :is(.name, .of) { overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.jx-group > .of { grid-row: 2; color: var(--muted); font-size: .75rem; }
+.jx-group > .name > small { color: var(--dim); font-size: .75rem; white-space: nowrap; }
+/* Its hours go under it, whole, where there is no room beside it. */
+.jx-group > .name.timed { overflow-x: visible; line-height: 1.6; white-space: normal; }
+.jx-groups:where(:has(.timed)) { grid-template-columns: minmax(min-content, 1fr) minmax(64px, 1fr) auto; }
+.jx-group > .track { position: relative; grid-row: 1 / 3; grid-column: 2; align-self: center; height: 12px; }
+.jx-group > .track::before { content: ''; position: absolute; inset: -4px auto -4px var(--zero); width: 1px; background: var(--dim); }
+.jx-group > .track > i { position: absolute; inset-block: 0; min-width: 2px; }
+.jx-group .up { left: var(--zero); background: var(--bull); }
+.jx-group .down { right: calc(100% - var(--zero)); background: var(--bear); }
+.jx-group > .made { grid-row: 1 / 3; grid-column: 3; align-self: center; text-align: right; white-space: nowrap; }
+.jx-more { align-self: flex-start; margin-top: 12px; }
+@container jx (max-width: 1080px) {
+  .jx-parts, .jx-parts.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jx-parts > .jk { grid-column: 1 / -1; border-bottom: 1px solid var(--border); }
+  .jx-parts > :nth-child(2) { border-left: 0; }
+  .jx-figures > div { padding-inline: 16px; }
+}
+
+/* ---------------------------------------------------------------- a trade typed in, or changed */
+.backdrop.tf-back { align-items: center; padding: 16px; }
+.dialog.tf { max-width: 1000px; max-height: 100%; font-size: .8125rem; }
+.dialog.tf > header { justify-content: space-between; min-height: 52px; padding: 1px 8px 0 20px; background: none; }
+.tf h2 { margin: 0; font-size: .9375rem; font-weight: 400; }
+.dialog.tf > header .iconbtn { align-self: stretch; min-width: 40px; }
+/* Two columns: what is typed, and beside it what it comes to over the button that keeps it. Each scrolls by itself. */
+.dialog.tf { display: grid; grid-template-columns: minmax(0, 1fr) 376px; grid-template-rows: auto minmax(0, 1fr) auto; }
+.dialog.tf > header { grid-column: 1 / -1; }
+.tf-all { display: contents; }
+.tf-left { display: grid; grid-row: 2 / 4; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 24px; min-width: 0; padding: 20px; overflow-y: auto; }
+.tf-right { display: flex; flex-direction: column; gap: 24px; min-height: 0; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface-2); }
+.tf-where { display: flex; align-items: center; gap: 12px; }
+.tf-where > b { font-size: .9375rem; font-weight: 400; }
+.tf-market { display: flex; flex: 1; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px; text-align: left; }
+.tf-market:hover { border-color: var(--muted); }
+.tf-market > b { flex: 0 1 auto; min-width: 0; overflow-x: clip; font-size: .9375rem; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+/* The exchange gives way before the coin's name does. */
+.tf-market > .venue { flex: 0 100 auto; min-width: 0; overflow: hidden; }
+.tf-market > svg { flex: none; color: var(--muted); }
+.tf .grow { flex: 1; min-width: 0; }
+/* Which way it goes is told by its colour where it is chosen. */
+.tf .ways { flex: 0 0 200px; gap: 0; background: var(--surface-3); }
+.tf .ways button { flex: 1; min-height: 36px; font-size: .8125rem; }
+.tf .ways .long.on { background: color-mix(in oklab, var(--surface), var(--bull) 20%); color: var(--bull); box-shadow: none; }
+.tf .ways .short.on { background: color-mix(in oklab, var(--surface), var(--bear) 26%); color: var(--bear); box-shadow: none; }
+.tf-mode { display: flex; flex-direction: column; gap: 10px; }
+.tf .jr-in { min-height: 36px; }
+.tf-steps { display: grid; gap: 8px; }
+.tf-step { display: grid; grid-template-columns: 58px 100px 192px 86px minmax(0, 1fr); align-items: center; gap: 8px; }
+.tf-step.names { min-height: 14px; color: var(--muted); }
+.tf-step.names .units { justify-self: start; margin-left: 4px; }
+.tf-step .jr-in { width: 100%; padding-inline: 9px; }
+.tf-step .way > span { display: block; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.tf-step.still .way { color: var(--muted); }
+.tf-step .tail { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; font-size: .75rem; }
+.tf-step .tail > span { overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.tf-step .tail .iconbtn { height: 28px; margin-right: -4px; }
+.tf-step > .om-slide { grid-column: 2 / 5; min-width: 0; margin: -2px 8px 2px; }
+.tf-step.foot { display: flex; flex-wrap: wrap; gap: 6px 22px; min-height: 26px; padding-left: 66px; }
+.tf-another { gap: 7px; min-height: 26px; color: var(--muted); }
+.tf-another:hover { color: var(--primary); }
+.tf-when { position: relative; display: block; }
+.tf-when > span { display: none; }
+.tf-when .jr-in { padding-inline: 10px 6px; font-size: .75rem; --up: 0px; }
+.tf-when .jr-in::-webkit-calendar-picker-indicator { width: 13px; margin: 0; padding: 0; }
+.tf-when.off .jr-in { color: transparent; }
+.tf-average { margin: -8px 0 0; padding-left: 66px; color: var(--muted); }
+.tf-average b { color: var(--text); font-weight: 400; }
+.sb-size { position: relative; display: block; }
+.sb-size.pct .jr-in { padding-right: 24px; }
+.sb-size.pct::after { content: '%'; position: absolute; top: 50%; right: 10px; color: var(--dim); transform: translateY(-50%); pointer-events: none; text-box: trim-both cap alphabetic; }
+.tf-four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px 16px; }
+.tf-box { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 11px; min-width: 0; }
+.tf-box > .name { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 14px; color: var(--muted); }
+.tf-box > .name > span { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.tf-box .iconbtn { height: 22px; margin: -4px -5px -4px 0; }
+.tf-box .jr-in { width: 100%; }
+.tf-box > small { min-height: 9px; font-size: .75rem; line-height: 1.35; }
+.tf-off { max-width: 240px; }
+.tf .tf-note { min-height: 40px; }
+/* A stop or a target in parts, a row each. */
+.sb { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.sb-head { display: flex; align-items: center; gap: 10px; min-height: 26px; }
+.sb-head h3 { white-space: nowrap; }
+.sb-more { gap: 6px; min-height: 26px; padding: 0 10px; background: var(--surface-3); color: var(--muted); font-size: .75rem; }
+.sb-more:hover { color: var(--text); }
+.sb-splits { display: inline-flex; gap: 1px; }
+.sb-splits button { min-height: 26px; padding: 0 8px; color: var(--dim); font-size: .75rem; }
+.sb-splits button:hover { color: var(--text); }
+.sb-splits button.on { background: var(--surface-3); color: var(--text); }
+.sb-row { display: grid; grid-template-columns: 12px minmax(0, 1.15fr) minmax(0, 1fr) 74px minmax(108px, auto) 24px; align-items: center; gap: 4px 10px; }
+.sb-row .jr-in { width: 100%; }
+.sb-row .om-slide { min-width: 0; margin: 0 8px; }
+.sb-n { color: var(--dim); font-size: .75rem; }
+.sb-rest { display: flex; grid-column: 3 / 5; align-items: center; justify-content: space-between; min-height: 36px; padding: 0 10px; background: var(--surface-2); color: var(--muted); }
+.sb-hint { overflow-x: clip; font-size: .75rem; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.sb-x { grid-column: 6; grid-row: 1; align-self: stretch; padding: 0; }
+/* The trade as it is typed, and what it comes to. */
+.tf-draw { display: grid; gap: 10px; }
+.tf-draw .plot { position: relative; height: 236px; background: var(--bg); overflow: hidden; }
+.tf-draw .plot > p { display: flex; align-items: center; justify-content: center; height: 100%; margin: 0; padding: 0 24px; text-align: center; }
+.tf-draw .plot > span { position: absolute; left: calc(100% - 70px); color: var(--muted); font-size: .75rem; transform: translateY(-50%); white-space: nowrap; }
+.tf-draw .plot > .bull { color: var(--bull); }
+.tf-draw .plot > .bear { color: var(--bear); }
+.tf-draw .plot > .even { color: var(--even); }
+.tf-sum { display: grid; gap: 18px; container-type: inline-size; }
+.tf-sum > p { margin: 0; color: var(--muted); }
+.tf-sum > b { font-size: min(2.125rem, calc(100cqi / (max(var(--n), 1) * 0.61))); font-weight: 400; line-height: 1; letter-spacing: -0.01em; white-space: nowrap; }
+.tf-sum > b.two, .tf-brief > b.two { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 12px; font-size: 1.375rem; }
+.tf b.two > small { color: var(--muted); font-size: .8125rem; }
+.tf-sum > .even, .tf-brief > .even { color: var(--even); }
+.tf-sum dl { display: grid; gap: 17px; margin: 0; }
+.tf-sum dl:empty { display: none; }
+.tf-sum dl > div { display: flex; justify-content: space-between; gap: 12px; }
+.tf-sum dt { color: var(--muted); }
+.tf-sum dd { margin: 0; white-space: nowrap; }
+.dialog.tf > footer.tf-foot { display: grid; grid-column: 2; align-items: stretch; justify-content: stretch; gap: 12px; padding: 4px 16px 16px; border-top: 0; border-left: 1px solid var(--border); font-size: .8125rem; }
+.tf-brief { display: none; }
+.jx-go.tf-save { min-height: 42px; }
+@media (max-width: 900px) {
+  .dialog.tf { grid-template-columns: minmax(0, 1fr) 290px; }
+  .tf-four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tf-step { grid-template-columns: 58px minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, .8fr); }
+  .tf-step > .tail { grid-column: 2 / -1; }
+}
+
+/* ---------------------------------------------------------------- the weekly review */
+.jr-review { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: 100%; font-size: .8125rem; }
+.jr-weeks { display: flex; flex-direction: column; padding-top: 8px; border-right: 1px solid var(--border); background: var(--surface); }
+.jr-weeks button { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 20px; text-align: left; color: var(--muted); }
+.jr-weeks button:hover { background: var(--surface-2); color: var(--text); }
+.jr-weeks button.cur { background: var(--surface-2); color: var(--text); box-shadow: inset 2px 0 0 var(--primary); }
+.jr-weeks .bull { display: inline-flex; color: var(--bull); }
+.jr-review-body { display: flex; flex-direction: column; gap: 24px; min-width: 0; padding: 28px 40px 40px; }
+.jr-review-body > * { width: 100%; max-width: 760px; }
+.jr-review-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.jr-review-head h2 { margin: 0; color: var(--text); font-size: 1.0625rem; font-weight: 400; }
+.jt-sum dl { display: flex; flex-wrap: wrap; gap: 18px 36px; margin: 0; }
+.jt-sum dl > div { display: flex; flex-direction: column; gap: 12px; }
+.jt-sum dt { color: var(--muted); font-size: .75rem; }
+.jt-sum dd { margin: 0; font-size: 1.0625rem; white-space: nowrap; }
+.jt-sum dd.bull { color: var(--bull); }
+.jt-sum dd.bear { color: var(--bear); }
+.jr-quiet { margin: 0; }
+.jr-slips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -4px 0 0; }
+.jh-tag { height: 22px; padding: 0 8px; background: var(--surface-3); color: var(--muted); font-size: .75rem; }
+.jh-tag.slip { background: color-mix(in oklab, var(--surface), var(--even) 16%); color: var(--even); }
+.jr-q { display: flex; flex-direction: column; gap: 9px; color: var(--text); line-height: 1.45; }
+.jr-q .dim { font-size: .75rem; }
+.jr-q .jr-in { min-height: 64px; padding: 9px 11px; field-sizing: content; }
+.jr-review .jp-fold .jr-q { margin-top: 20px; }
+
+/* ---------------------------------------------------------------- fingers */
+@media (max-width: 700px), (pointer: coarse) {
+  .jr-head .jr-add { min-height: 36px; }
+  .jc { min-height: 40px; }
+  .jf-chips .jc { min-height: 42px; }
+  .js-pick button, .js-pick.wrap button { min-height: 38px; font-size: .8125rem; }
+  .js-pick.looks button { min-height: 34px; }
+  .js-pick.units button { min-height: 0; }
+  /* Small to see, a finger's size to press. */
+  .js-pick.units button::before { inset: -14px -6px; }
+  .jx-btn { min-height: 38px; padding: 0 13px; font-size: .8125rem; }
+  .jx-go { min-height: 42px; }
+  .jx-link { min-height: 34px; }
+  .jy-which > button { min-height: 40px; }
+  .tf-another, .sb-more, .sb-splits button { min-height: 36px; }
+  .jk-turn .iconbtn { min-width: 40px; height: 40px; }
+  .jp-fold summary { min-height: 40px; }
+  .jt-search { min-height: 38px; }
+  .tf .ways button { min-height: 44px; }
+  /* At this size a phone does not zoom into the box it types in. */
+  .jt-search input, .jd-field .jr-in, .tf .jr-in, .jf-own, .sb-row .jr-in { --up: var(--lift-l, 0px); font-size: 1rem; line-height: 1.25rem; }
+  .jf-notes, .tf .tf-note, .jr-q .jr-in { font-size: 1rem; line-height: 1.5; }
+  .jd-field .jr-in, .tf .jr-in, .jf-own, .sb-rest { min-height: 44px; }
+}
+
+/* ---------------------------------------------------------------- phones */
+/* What is read at arm's length is twelve pixels or more, and every part is as wide as the glass. */
+@media (max-width: 700px) {
+  .jy-share > .picks > div { grid-template-columns: minmax(0, 1fr); justify-items: stretch; }
+  .jy-share .also .jc { flex: 1 1 auto; }
+  /* The pages, a new trade and the way out on one line. */
+  .journal:not(.training) > .jr-head { flex-wrap: nowrap; gap: 8px; min-height: 52px; padding: 0 4px 0 16px; }
+  .journal:not(.training) > .jr-head .jr-title, .journal:not(.training) > .jr-head > .grow, .jr-add .long { display: none; }
+  .journal:not(.training) > .jr-head > .tab-strip { order: 0; flex: 1; gap: 16px; min-width: 0; }
+  .journal:not(.training) > .jr-head > .tab-strip > button { font-size: .875rem; }
+  .jr-add .short { display: block; }
+  .journal:not(.training) > .jr-head > .iconbtn { min-width: 40px; margin: 0; }
+
+  /* The diary: what was made and what is left to do, then the trades. */
+  .jy { display: block; }
+  .jy-rail { position: static; gap: 20px; height: auto; padding: 22px 16px 20px; border: 0; border-bottom: 1px solid var(--border); }
+  .jy-rail > :is(.jy-curve, .jk) { display: none; }
+  .jy-figures { grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 12px; }
+  .jy-figures > div { flex-direction: column; justify-content: flex-start; gap: 12px; }
+  .jy-figures > :nth-child(n + 4) { display: none; }
+  .jx-go.jy-todo { position: static; box-shadow: none; min-height: 46px; margin: 4px 0 0; font-size: .875rem; }
+  .jy-feed { padding: 14px 0 24px; }
+  .jy-bar { gap: 10px 6px; padding: 0 16px; }
+  .jy-bar > .looks button { padding: 0 9px; }
+  .jy-bar > .jy-which { flex: 1; min-width: 0; }
+  .jy-menu { width: calc(100cqw - 32px); }
+  /* A glass before the switch; pressed, or with words in it, a line of its own. */
+  .jt-search { width: 38px; margin: 0; padding: 0 12px; background: none; }
+  .jt-search svg { flex: none; }
+  .jt-search:focus-within, .jt-search:not(:has(input:placeholder-shown)) { order: 4; width: 100%; background: var(--surface-2); }
+  .jy-bar > .jx-btn { order: 5; }
+  /* A day is a leaf of the calendar, there as long as its trades are being read. */
+  .jy-day > h2.leaf { position: sticky; top: 0; z-index: 3; justify-content: flex-start; align-items: center; gap: 12px; min-height: 56px; margin: 18px 0 2px; padding: 0 16px; background: var(--surface-3); font-size: 1rem; }
+  .jy-day > .leaf > .n { min-width: 2ch; font-size: 1.75rem; line-height: 1; letter-spacing: -0.02em; }
+  .leaf > :is(.d, .s) { display: grid; gap: 10px; min-width: 0; }
+  .leaf > .d > * { overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+  .leaf > .s { flex: none; justify-items: end; margin-left: auto; }
+  .leaf > .s > b { font-weight: 400; }
+  .leaf small { color: var(--muted); font-size: .8125rem; }
+  /* Over thin lines it is a line itself. */
+  .jy-day > h2.leaf.thin { min-height: 44px; margin-top: 12px; }
+  .jy-day > .leaf.thin > .n { font-size: 1.375rem; }
+  .leaf.thin > :is(.d, .s) { display: flex; align-items: center; }
+  .leaf.thin > .d > span { flex: none; }
+  .leaf.thin > .d > small { min-width: 0; }
+  .jy-feed.picking .leaf { top: 54px; }
+  .jy-slot { scroll-margin-top: 62px; }
+  .jy-card { grid-template-columns: minmax(0, 1fr) auto; gap: 16px; padding: 16px; }
+  .jy-card > .jy-about { display: contents; }
+  .jy-chart { grid-column: 1 / -1; grid-row: 3; }
+  .jy-card > .jy-about > .jy-name { grid-column: 1; grid-row: 1; gap: 10px; }
+  .jy-made { grid-column: 2; grid-row: 1 / 3; align-content: center; gap: 12px; }
+  .jy-made > b { font-size: 1.375rem; }
+  .jy-made > small { font-size: .8125rem; }
+  .jy-card > .jy-about > :not(.jy-name) { grid-column: 1 / -1; }
+  .jy-card > .jy-about > .jy-where { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 12px; min-width: 0; margin: -6px 0 0; color: var(--muted); font-size: .8125rem; white-space: nowrap; }
+  .jy-nums { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 12px; margin: 2px 0; }
+  .jy-nums > div { display: grid; gap: 10px; }
+  .jy-nums dt { color: var(--muted); font-size: .75rem; }
+  .jy-nums dd { margin: 0; color: var(--text); font-size: .875rem; white-space: nowrap; }
+  .jy-ask { gap: 14px; }
+  .jy-ask > p { flex-wrap: wrap; gap: 12px 14px; }
+  .jy-chips { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .jy-chips .jc { min-height: 56px; }
+  .jy-said { flex-wrap: wrap; gap: 4px 14px; font-size: .875rem; }
+  .jy-said > .jy-note { flex: 1 1 100%; margin-top: 4px; color: var(--muted); line-height: 1.5; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .jy-line.phone { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 20px 20px; gap: 7px 12px; height: 74px; padding: 0 16px; align-content: center; }
+  .jy-line.phone > .at { overflow-x: clip; text-overflow: ellipsis; }
+  .jy-line.phone > .who > b { font-size: .9375rem; }
+  .jy-line.phone > .made { font-size: 1.0625rem; }
+  .jy-line.phone > .said { flex-wrap: nowrap; justify-content: flex-end; justify-self: end; height: 20px; }
+  .jy-line.phone > .said::before { height: 20px; }
+  .jy-line.phone .jy-fill > b { text-underline-offset: 4px; }
+  .jy-slot.thin:has(+ .thin) { margin-bottom: 2px; }
+  .jp { gap: 30px; padding: 8px 16px 24px; }
+  .jf-chips.setups { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .jf-foot .jf-next { flex: 1 1 100%; }
+  .jn-row .jx-go { justify-self: stretch; }
+  .jp-do .jx-btn { flex: 1; }
+  .jp-fills li > :last-child { display: none; }
+  .jp-fills { grid-template-columns: minmax(0, 1.2fr) auto auto auto; font-size: .8125rem; }
+  .jp-fills li { min-height: 36px; }
+
+  /* The dashboard, one part under another. */
+  .jx-hero { padding: 22px 16px 6px; }
+  .jx-hero > header { flex-direction: column; align-items: stretch; gap: 24px; }
+  .jx-hero > header .js-pick button, .jx-part > header .by button { flex: 1 1 auto; padding: 0 6px; }
+  .jx-when { flex-direction: column; align-items: stretch; }
+  .jx-period { justify-items: stretch; gap: 6px; }
+  .jx-step { justify-content: space-between; }
+  .jx-step > .iconbtn { min-width: 44px; height: 40px; }
+  .jx-step > b { font-size: .875rem; }
+  .jx-hero > header .js-pick, .jx-part > header .by { display: flex; }
+  .jx-part > header .by { flex: 1 1 100%; }
+  .jx-eq { grid-template-columns: minmax(0, 1fr) 48px; grid-template-rows: 190px 30px; margin-top: 20px; }
+  .jx-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jx-figures > div { padding: 20px 16px; }
+  .jx-figures dd.sub, .jx-sides small { line-height: 1.5; text-wrap: balance; white-space: normal; }
+  .jx-figures > :nth-child(odd) { border-left: 0; }
+  .jx-figures > :nth-child(n + 3) { border-top: 1px solid var(--border); }
+  .jx-figures > :last-child { grid-column: 1 / -1; }
+  .jx-parts { display: block; }
+  .jx-parts > * { padding: 22px 16px; border-left: 0; }
+  /* So many side by side leave no room for each one's sum: the best and the worst say theirs. */
+  .jx-cols { gap: 2px; }
+  .jx-cols.many .jx-col:not(.peak) b { display: none; }
+  .jx-cols.many .jx-col > .of { font-size: .6875rem; }
+  /* Month names longer than three letters: one a quarter, whole. */
+  .jx-cols.many.long .jx-col > .of { align-self: center; overflow: visible; }
+  .jx-cols.many.long .jx-col:not(:nth-child(3n + 1)) > .of { visibility: hidden; }
+  .jx-parts > .jk { border-bottom: 0; }
+  .jx-parts > * + * { border-top: 1px solid var(--border); }
+  .jx-parts .jk-grid { grid-template-columns: repeat(7, minmax(0, 1fr)) minmax(40px, auto); grid-auto-rows: 50px; max-height: none; }
+  .jk-head { flex-wrap: wrap; }
+  .jk-fig { right: 5px; bottom: 7px; font-size: .6875rem; }
+  .jk-date { top: 7px; left: 6px; font-size: .6875rem; }
+  .jk-week { font-size: .6875rem; }
+  /* The name and its sum on one line, the count and its bar under them, so neither is cut. */
+  .jx-groups { grid-template-columns: auto minmax(0, 1fr) auto; grid-auto-rows: minmax(58px, auto); max-height: none; }
+  .jx-group { column-gap: 12px; }
+  .jx-group > .name { grid-column: 1 / 3; }
+  .jx-group > .track { grid-row: 2; grid-column: 2 / 4; height: 10px; }
+  .jx-group > .made { grid-row: 1; }
+  .jx-more { margin-top: 6px; }
+
+  /* A trade typed in: the whole glass, what it comes to beside the button at its foot. */
+  .backdrop.tf-back { padding: 0; }
+  .dialog.tf { display: flex; max-width: none; height: 100%; border: 0; }
+  .dialog.tf > header { padding-left: 16px; }
+  /* One column, the drawing under the market it is of and what it comes to at the end. */
+  .tf-all { display: flex; flex: 1; flex-direction: column; gap: 26px; min-height: 0; padding: 16px 16px 24px; overflow-y: auto; }
+  .tf-all > * { display: contents; }
+  .tf-all > * > * { flex: none; order: 2; }
+  .tf-all .tf-where { order: 0; }
+  .tf-all .tf-draw { order: 1; margin-top: -10px; }
+  .tf-all .tf-sum { order: 3; padding-top: 24px; border-top: 1px solid var(--border); }
+  .tf-draw .plot { height: 140px; }
+  .tf .ways { flex-basis: 148px; }
+  .tf-market { min-height: 44px; padding: 0 10px; }
+  /* Its mark says which exchange; the coin's name needs the width. */
+  .tf-market .venue-name { display: none; }
+  .tf-steps { gap: 16px; }
+  .tf-step { grid-template-columns: minmax(0, 1fr) minmax(0, 1.32fr) minmax(0, .82fr); gap: 12px 8px; }
+  .tf-step.names { display: flex; justify-content: flex-end; gap: 12px; margin-bottom: -4px; }
+  .tf-step.names > span:not(:nth-child(4)) { display: none; }
+  .tf-step .way { grid-column: 1 / 3; grid-row: 1; }
+  .tf-step > .tail { grid-column: 3; grid-row: 1; font-size: .8125rem; }
+  .tf-step.in > .tail, .tf-step.out > .tail { justify-self: end; }
+  .tf-step > .om-slide { grid-column: 1 / -1; margin: 0 8px; }
+  .tf-step.foot { gap: 4px 24px; padding-left: 0; }
+  .tf-average { margin-top: -14px; padding-left: 0; line-height: 1.5; }
+  .tf-step .price::placeholder { font-size: .8125rem; }
+  /* No room for the browser's own way of writing a time: it is written short, and a press anywhere on it opens the picker. */
+  .tf-when { height: 44px; border: 1px solid var(--border); background: var(--bg); }
+  .tf-when:focus-within { border-color: var(--primary); }
+  .tf-when > span { position: absolute; top: 50%; inset-inline: 0; display: block; padding: 0 9px; overflow-x: clip; font-size: .875rem; transform: translateY(-50%); white-space: nowrap; text-box: trim-both cap alphabetic; }
+  .tf-when > .jr-in { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; opacity: 0; }
+  .tf-when > .jr-in::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .tf-four { row-gap: 24px; }
+  .tf-box .iconbtn { min-width: 40px; height: 34px; margin: -10px -12px -10px 0; }
+  .sb-head { flex-wrap: wrap; }
+  .sb-splits { order: 1; flex: 1 0 100%; }
+  .sb-splits button { flex: 1; background: var(--surface-2); }
+  .sb-row { grid-template-columns: 12px minmax(0, 1fr) 96px 34px; gap: 8px; }
+  .sb-row .sb-x { grid-column: 4; }
+  .sb-row .sb-rest { grid-column: 3; }
+  .sb-row .om-slide { grid-column: 2 / -1; grid-row: 2; margin: 2px 9px; }
+  .sb-row .sb-hint { grid-column: 2 / -1; text-align: left; }
+  .dialog.tf > footer.tf-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-top: 1px solid var(--border); background: var(--surface-2); }
+  .tf-foot .jd-error { flex: 1 0 100%; padding: 0; }
+  .tf-brief { display: grid; flex: 1; gap: 11px; min-width: 0; }
+  .tf-brief > b { font-size: 1.375rem; font-weight: 400; line-height: 1; white-space: nowrap; }
+  .tf-brief > b.two { gap: 6px 8px; font-size: .9375rem; }
+  .tf-brief > small { font-size: .75rem; line-height: 1.3; }
+  .jx-go.tf-save { flex: none; min-width: 150px; min-height: 48px; margin: 0; box-shadow: none; }
+
+  /* The week looked back on. */
+  .jr-review { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 0; padding: 0; }
+  /* It fades where more weeks lie to the side. */
+  .jr-weeks { flex-direction: row; padding: 0; border: 0; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent); }
+  .jr-weeks button { flex: none; min-height: 44px; }
+  .jr-weeks button.cur { box-shadow: inset 0 -2px 0 var(--primary); }
+  .jr-review-body { padding: 22px 16px; }
+  .jt-sum dl { display: flex; gap: 20px 8px; }
+  .jt-sum dl > div { flex: 1 1 calc(50% - 4px); flex-direction: column; justify-content: space-between; gap: 11px; }
+  .jt-sum dd { font-size: 1.125rem; }
+  .jr-q .dim { font-size: .75rem; }
+}
+/* The narrowest phones. */
+@media (max-width: 380px) {
+  /* The plus alone: the pages' names need the width. */
+  .jr-head .jr-add { width: 44px; padding: 0; }
+  .jr-add .short { display: none; }
+  .jy-bar > .looks button { padding: 0 6px; font-size: .75rem; }
+  .jy-which > button { gap: 6px; }
+  .tf .ways { flex-basis: 132px; }
+}
+:root:is(:lang(es), :lang(fr), :lang(ja), :lang(ms), :lang(tr), :lang(vi), :lang(ru)) .journal:not(.training) > .jr-head > .tab-strip { gap: 14px; }
+@media (max-width: 430px) { :root:is(:lang(es), :lang(fr), :lang(ja), :lang(ms), :lang(tr), :lang(vi), :lang(ru)) .journal:not(.training) > .jr-head > .tab-strip { gap: 10px; } :root:is(:lang(es), :lang(fr), :lang(ja), :lang(ms), :lang(tr), :lang(vi), :lang(ru)) .journal:not(.training) > .jr-head > .tab-strip > button { font-size: .75rem; } }

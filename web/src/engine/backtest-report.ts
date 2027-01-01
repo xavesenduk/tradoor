@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A backtest's report as the formula module writes it (crates/frost-script-wasm
  * `fx_backtest`), read into what the strategy tester shows: kept apart so the

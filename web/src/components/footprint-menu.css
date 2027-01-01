@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+.menu.fpm { width: 520px; max-width: calc(100% - 8px); max-height: calc(100% - 29px); overflow-y: auto; padding: 4px 0; }
+/* Two columns where the chart has the room, one under the other where it has not. */
+.fpm-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+.fpm-cols > div { min-width: 0; padding-bottom: 4px; }
+.fpm-cols > div + div { box-shadow: -1px 0 var(--border); }
+.menu.fpm button > span, .fpm-row > span { text-box: trim-both cap alphabetic; }
+.menu.fpm .fpm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; height: 26px; padding: 0 10px; font-size: .6875rem; white-space: nowrap; color: var(--text); }
+.menu.fpm .fpm-row.off, .menu.fpm .fpm-row:disabled { color: var(--dim); }
+.menu.fpm .menu-head { padding: 8px 10px 4px; }
+.fpm-row .box { flex: none; height: 20px; padding: max(0em, var(--lift, 0em)) 4px max(0em, -1 * var(--lift, 0em)); }
+.fpm-row input.box { width: 84px; text-align: right; }
+/* An imbalance's own figures, under it and only while it is on. */
+.fpm-sub { margin-left: 10px; border-left: 1px solid var(--border); }
+.fpm-chips { display: flex; flex-wrap: wrap; gap: 3px; padding: 0 10px 6px; }
+.fpm-chips.two { display: grid; grid-template-columns: 1fr 1fr; }
+.menu.fpm .fpm-chips button, .menu.fpm .fpm-seg button { justify-content: center; width: auto; height: 22px; padding: 0 8px; background: var(--surface-2); color: var(--muted); }
+.menu.fpm .fpm-chips button.cur, .menu.fpm .fpm-seg button.cur { background: var(--primary); color: var(--bg); }
+.fpm-seg { display: flex; flex: none; gap: 1px; }
+.menu.fpm .fpm-seg button { height: 20px; padding: 0 10px; }
+/* Two lines' room whatever the mode says: a shorter word would move every row under it. */
+.fpm-say { min-height: 2.8em; margin: 0; padding: 0 10px 4px; color: var(--muted); font-size: .625rem; line-height: 1.4; }
+.menu.fpm .fpm-reset { justify-content: center; height: 24px; color: var(--muted); }
+@media (hover: hover) { .menu.fpm .fpm-chips button:not(.cur):hover, .menu.fpm .fpm-seg button:not(.cur):hover { background: var(--surface-3); color: var(--primary); } }
+@media (pointer: coarse) {
+  .menu.fpm .fpm-row { height: 38px; }
+  .menu.fpm .fpm-chips button, .menu.fpm .fpm-seg button, .menu.fpm .fpm-reset { height: 34px; }
+  .fpm-row .box { height: 30px; font-size: 1rem; }
+  .fpm-row input.box { width: 96px; }
+}
+/* The favourite tools float over the whole page, this menu with it: they stand aside while it is open. */
+:root:has(.fpm) .favbar { visibility: hidden; }

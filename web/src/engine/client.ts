@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The page's side of the engine worker. One worker serves every chart, so they
  * share WASM memory, loaded history and exchange sockets.
@@ -15,6 +18,8 @@ export interface SlotHandlers {
   replay(value: ReplayState): void;
   /** The chart's closed bars, while its strategy tester watches them. */
   bars?(value: ChartBars): void;
+  /** Its engine slot was let go while the panel was on screen: the panel builds a new one. */
+  lost?(): void;
 }
 
 
@@ -62,6 +67,18 @@ function dispatch(msg: FromWorker): void {
       else p.resolve(msg.value);
       return;
     }
+    case 'evicted': {
+      // Let go for room while off screen: the panel builds a new chart when shown. Shown again
+      // already (its "visible" crossed the worker's eviction on the way, on a desktop switch),
+      // it would keep a canvas nothing draws on any more, black until a reload: it builds now.
+      const panel = panelOf.get(msg.id);
+      const shown = slots.get(msg.id);
+      slots.delete(msg.id);
+      panelOf.delete(msg.id);
+      if (panel && charts.get(panel)?.id === msg.id) charts.delete(panel);
+      shown?.lost?.();
+      return;
+    }
     case 'price': {
       const panel = panelOf.get(msg.id);
       if (panel) setPrices(panel, nextPrice(prices[panel], msg.market, msg.price, msg.precision));
@@ -101,7 +118,7 @@ export function send(msg: ToWorker, transfer: Transferable[] = []): void {
   engine().postMessage(msg, transfer);
 }
 
-// Development only: `__tradoorSend({ t: 'loseGpu', id: 'chart-0', ms: 1500 })` in the console.
+// Development only: `__tradoorSend({ t: 'loseGpu', id: 'chart-0', ms: 1500 })` in the console, or `{ t: 'evict', id: 'chart-0' }`.
 if (import.meta.env.DEV) (globalThis as { __tradoorSend?: typeof send }).__tradoorSend = send;
 
 export function call<K extends CallName>(name: K, args: Calls[K]['args']): Promise<Calls[K]['result']> {
@@ -120,8 +137,12 @@ export interface HeldChart {
   readonly text: HTMLCanvasElement;
   /** The liquidation feed, over the other two: a hit moving redraws it alone. */
   readonly feed: HTMLCanvasElement;
+  /** Notes, tables, emoji and pictures, under the feed: made with the first one (engine/stickers.ts). */
+  layer?: HTMLCanvasElement;
   /** Whether the canvases have been handed to the engine yet. */
   created: boolean;
+  /** What the panel last fed this chart's footprint, kept with it while it is parked. */
+  footprint?: { drawn: string; bars: readonly unknown[]; since: number | null; resume?: unknown };
 }
 
 const charts = new Map<string, HeldChart>();
@@ -145,16 +166,23 @@ export function holdChart(panelId: string, handlers: SlotHandlers): HeldChart {
   return chart;
 }
 
-/** The panel's chart is off screen: kept, paused, while the panel still exists; freed once it does not. */
-export function releaseChart(panelId: string, stillOpen: boolean): void {
+/** The engine slot a chart panel draws in, for a message to it from outside the panel. */
+export const chartSlot = (panelId: string): string | undefined => charts.get(panelId)?.id;
+
+/** The panel's chart is off screen: kept, paused, while the panel still exists; freed once it does not.
+ *  `handlers`, the mount letting go: a newer mount that holds it already (a phone going from two
+ *  charts to one mounts the one before the pair lets go) keeps it whole, its legend included. */
+export function releaseChart(panelId: string, stillOpen: boolean, handlers?: SlotHandlers): void {
   const chart = charts.get(panelId);
   if (!chart) return;
+  if (handlers && slots.has(chart.id) && slots.get(chart.id) !== handlers) return;
   slots.delete(chart.id);
   chart.gl.remove();
   chart.text.remove();
+  chart.layer?.remove();
   chart.feed.remove();
   if (stillOpen) {
-    if (chart.created) send({ t: 'visible', id: chart.id, value: false });
+    if (chart.created) send({ t: 'visible', id: chart.id, value: false, parked: true });
     return;
   }
   charts.delete(panelId);

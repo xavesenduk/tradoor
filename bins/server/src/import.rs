@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! `tradoor-server import-drawings drawings.jsonl`
 //!
 //! One JSON object per line: `{market, timeframe, kind, points, style, label}`,

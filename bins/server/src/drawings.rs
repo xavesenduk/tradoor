@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Hand-drawn markup, stored per browser and market. The timeframe it was drawn
 //! on is kept, but every timeframe of the market shows it: anchors are epoch ms
-//! and price, which mean the same thing on any bar length — as on TradingView.
+//! and price, which mean the same thing on any bar length.
 //! Every query is scoped to the owner the request names, so one browser can
 //! neither see nor change another's — and to the chart, candles or TPO, which
 //! keep separate drawings.
@@ -20,21 +23,34 @@ use tradoor_venues::MarketRef;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
 
-pub const KINDS: [&str; 13] = ["path", "trendline", "horizontal", "ray", "rect", "fib", "text", "measure", "long", "short", "brush", "channel", "circle"];
+pub const KINDS: [&str; 76] = [
+    "path", "trendline", "horizontal", "vertical", "cross", "ray", "rect", "fib", "text", "measure", "long", "short", "brush", "channel", "circle", "disk", "ellipse", "triangle", "rotrect", "arc", "curve", "dcurve", "regression", "flat", "disjoint", "pitchfork", "schiff", "mschiff", "marker", "markup", "markdown", "pricelabel",
+    "pricenote", "callout", "flag", "pin", "fibext", "fibtime", "fibcircles", "fibfan", "gannbox", "gannfan", "signpost", "comment", "avwap", "vprofile", "avprofile", "barspattern",
+    "xabcd", "cypher", "headshoulders", "abcd", "tripattern", "threedrives", "elliott5", "elliott3", "elliotttri", "elliottwxy", "elliottwxyxz", "cyclic", "timecycles", "sine",
+    "insidepitchfork", "pitchfan", "fibtimeext", "fibspiral", "fibarcs", "fibwedge", "gannsquare", "sector", "ghostfeed", "polyline", "note", "table", "emoji", "image",
+];
 /// A style is a flat object of short settings; this bounds what one row may carry.
 pub const MAX_STYLE_BYTES: usize = 8 * 1024;
 pub const MAX_POINTS: usize = 2000;
+/// The most a drawing's text may say, in characters: a few pages of notes.
+pub const MAX_LABEL: usize = 5_000;
 /// Drawings one browser keeps, over every market: far past any hand's work.
 pub const MAX_PER_OWNER: i64 = 20_000;
+/// And what they take together as stored: many times what any browser holds.
+const MAX_OWNER_BYTES: i64 = 32 * 1024 * 1024;
 
 /// Anchors each kind needs, and whether that is a minimum (path, brush) rather
 /// than an exact count.
 pub fn arity(kind: &str) -> Option<(usize, bool)> {
     Some(match kind {
-        "horizontal" | "ray" | "text" | "circle" => (1, false),
-        "trendline" | "rect" | "fib" | "measure" => (2, false),
-        "long" | "short" | "channel" => (3, false),
-        "path" | "brush" => (2, true),
+        "horizontal" | "vertical" | "cross" | "ray" | "text" | "circle" | "markup" | "markdown" | "pricelabel" | "flag" | "pin" | "signpost" | "comment" | "avwap" | "avprofile" | "note" | "table" | "emoji" | "image" => (1, false),
+        "trendline" | "rect" | "fib" | "measure" | "disk" | "ellipse" | "regression" | "marker" | "pricenote" | "callout" | "fibtime" | "fibcircles" | "fibfan" | "gannbox" | "gannfan" | "vprofile" | "cyclic" | "timecycles" | "sine" | "fibspiral" | "fibarcs" | "gannsquare" => (2, false),
+        "long" | "short" | "channel" | "triangle" | "rotrect" | "arc" | "curve" | "flat" | "disjoint" | "pitchfork" | "schiff" | "mschiff" | "fibext" | "barspattern" | "insidepitchfork" | "pitchfan" | "fibtimeext" | "fibwedge" | "sector" => (3, false),
+        "dcurve" | "abcd" | "tripattern" | "elliott3" | "elliottwxy" => (4, false),
+        "xabcd" | "cypher" => (5, false),
+        "elliott5" | "elliotttri" | "elliottwxyxz" => (6, false),
+        "headshoulders" | "threedrives" => (7, false),
+        "path" | "brush" | "ghostfeed" | "polyline" => (2, true),
         _ => return None,
     })
 }
@@ -62,11 +78,30 @@ pub fn parse_body(body: &Value) -> Result<DrawingInput, String> {
     })?;
     let points = parse_points(kind, b.get("points"))?;
     let style = parse_style(b.get("style"))?.unwrap_or_default();
-    let label = b.get("label").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
-    if kind == "text" && label.is_none() {
-        return Err("a text drawing needs a label".into());
+    let label = b.get("label").and_then(Value::as_str).and_then(|l| words(kind, l)).map(short_label).transpose()?;
+    if WORDED.contains(&kind) && label.is_none() {
+        return Err(format!("a {kind} drawing needs a label"));
+    }
+    if kind == "image" && !style.get("image").and_then(Value::as_str).is_some_and(crate::snapshots::valid_id) {
+        return Err("an image drawing names its picture in style.image".into());
     }
     Ok(DrawingInput { kind: kind.to_string(), points, style, label })
+}
+
+/// Kinds that are nothing without their words.
+const WORDED: [&str; 3] = ["text", "table", "emoji"];
+
+/// A label as it is kept: a table's tabs and line ends are its empty cells, and any other's are nothing at its ends.
+fn words<'a>(kind: &str, label: &'a str) -> Option<&'a str> {
+    Some(if kind == "table" { label } else { label.trim() }).filter(|l| !l.is_empty())
+}
+
+/// A label no longer than one may be.
+fn short_label(text: &str) -> Result<String, String> {
+    if text.chars().count() > MAX_LABEL {
+        return Err(format!("a label may be at most {MAX_LABEL} characters"));
+    }
+    Ok(text.to_string())
 }
 
 /// A style object: flat, scalar values only, and small. `None` when absent; a
@@ -180,9 +215,15 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Query(sco
     let (market, timeframe, chart) = scope.validated()?;
     let input = parse_body(&body).map_err(ApiError::bad_request)?;
     let client = state.pool.get().await?;
-    let held: i64 = client.query_one("SELECT count(*) FROM drawing WHERE owner = $1", &[&owner]).await?.get(0);
+    let all = client
+        .query_one("SELECT count(*), COALESCE(SUM(pg_column_size(points) + pg_column_size(style) + COALESCE(pg_column_size(label), 0)), 0)::int8 FROM drawing WHERE owner = $1", &[&owner])
+        .await?;
+    let (held, bytes): (i64, i64) = (all.get(0), all.get(1));
     if held >= MAX_PER_OWNER {
         return Err(ApiError::bad_request(format!("a browser may keep at most {MAX_PER_OWNER} drawings")));
+    }
+    if bytes >= MAX_OWNER_BYTES {
+        return Err(ApiError::bad_request("this browser's drawings take all the room they may: delete some first"));
     }
     if held == 0 && !crate::limits::new_owner(&state, &headers) {
         return Err(ApiError(axum::http::StatusCode::TOO_MANY_REQUESTS, "too many new browser ids from this address; wait a while".into()));
@@ -218,8 +259,8 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
         None => None,
         Some(Value::Null) => Some(None),
         Some(value) => {
-            let text = value.as_str().map(str::trim).filter(|l| !l.is_empty()).ok_or_else(|| ApiError::bad_request("label must be a non-empty string, or null to clear it"))?;
-            Some(Some(text.to_string()))
+            let text = value.as_str().and_then(|l| words(&kind, l)).ok_or_else(|| ApiError::bad_request("label must be a non-empty string, or null to clear it"))?;
+            Some(Some(short_label(text).map_err(ApiError::bad_request)?))
         }
     };
     let style = match b.get("style") {
@@ -230,8 +271,8 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
     if points.is_none() && label.is_none() && style.is_none() {
         return Err(ApiError::bad_request("nothing to change: send points, label or style"));
     }
-    if kind == "text" && matches!(label, Some(None)) {
-        return Err(ApiError::bad_request("a text drawing needs a label"));
+    if WORDED.contains(&kind.as_str()) && matches!(label, Some(None)) {
+        return Err(ApiError::bad_request(format!("a {kind} drawing needs a label")));
     }
     let label = label.unwrap_or_else(|| row.get(1));
 
@@ -297,6 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn a_table_keeps_its_empty_cells_and_a_picture_names_its_file() {
+        let label = |kind: &str, label: &str| parse_body(&json!({ "kind": kind, "points": [point()], "label": label })).map(|d| d.label);
+        assert_eq!(label("table", "\ta\t\n\t\t\n").unwrap().as_deref(), Some("\ta\t\n\t\t\n"));
+        assert_eq!(label("note", "  words \n").unwrap().as_deref(), Some("words"));
+        assert_eq!(label("note", "  ").unwrap(), None, "a note may be written later");
+        for kind in ["text", "table", "emoji"] {
+            rejects(json!({ "kind": kind, "points": [point()] }), "needs a label");
+        }
+        let image = |id: Value| json!({ "kind": "image", "points": [point()], "style": { "image": id, "ratio": 0.5 } });
+        assert!(parse_body(&image(json!("abcdefghij"))).is_ok());
+        for no in [json!("../../etc12"), json!("https://x.example/a.png"), json!(1), json!(null)] {
+            rejects(image(no), "names its picture");
+        }
+    }
+
+    #[test]
     fn accepts_and_keeps_only_time_and_price() {
         let ok = parse_body(&json!({ "kind": "trendline", "points": [point(), { "time": 1, "price": 63_000 }] })).unwrap();
         assert_eq!((ok.kind.as_str(), ok.points.len()), ("trendline", 2));
@@ -311,6 +368,8 @@ mod tests {
         rejects(json!({ "points": [point()] }), "invalid kind");
         rejects(json!({ "kind": "text", "points": [point()] }), "needs a label");
         rejects(json!({ "kind": "text", "points": [point()], "label": "   " }), "needs a label");
+        rejects(json!({ "kind": "text", "points": [point()], "label": "é".repeat(MAX_LABEL + 1) }), "at most 5000 characters");
+        assert!(parse_body(&json!({ "kind": "text", "points": [point()], "label": "é".repeat(MAX_LABEL) })).is_ok());
         rejects(json!({ "kind": "path", "points": [point()] }), "needs at least 2 points");
         rejects(json!({ "kind": "brush", "points": vec![point(); 2001] }), "at most 2000 points");
         rejects(json!({ "kind": "long", "points": [point(), point()] }), "needs exactly 3 points");

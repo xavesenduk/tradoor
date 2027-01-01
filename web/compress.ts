@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Each built file worth it, beside itself compressed at the best brotli and
  * gzip do — `index-….js.br`, `index-….js.gz` — for nginx to send as it is

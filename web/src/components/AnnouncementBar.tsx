@@ -1,11 +1,19 @@
-/** The owner's announcement, a strip atop the app: written as text, its link opened apart. */
-import { Show } from 'solid-js';
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
+/** The owner's announcement, a strip atop the app: written as text, its link opened apart. A banner in the centre loads its own code. */
+import { lazy, Show } from 'solid-js';
 import { announcement, closeAnnouncement } from '../lib/announcement';
 import { Icon } from '../lib/icons';
 import { tl } from '../lib/i18n';
 
+const AnnouncementBanner = lazy(() => import('./AnnouncementBanner'));
+const AnnouncementPopup = lazy(() => import('./AnnouncementPopup'));
+
 export function AnnouncementBar() {
   return (
+    <Show when={announcement()?.place !== 'popup'} fallback={<AnnouncementPopup />}>
+    <Show when={announcement()?.place !== 'centre'} fallback={<AnnouncementBanner />}>
     <Show when={announcement()} keyed>
       {(a) => (
         <div class="announce" classList={{ warn: a.tone === 'warn' }} role="status">
@@ -29,6 +37,8 @@ export function AnnouncementBar() {
           </button>
         </div>
       )}
+    </Show>
+    </Show>
     </Show>
   );
 }

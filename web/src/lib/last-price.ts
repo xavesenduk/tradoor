@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** A chart's last traded price, and which way it last moved. */
 export interface LastPrice {
   /** The market it was traded on: a chart switched to another has none yet. */

@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * The TPO settings dialog's layout: MMT's tabs, field names and hints.
+ * The TPO settings dialog's layout: its tabs, field names and hints.
  * Loaded with the dialog; the defaults themselves live in tpo-settings, which
  * the chart needs from the start.
  */
+import { NAKED_TIP } from './tpo-looks';
 import { TPO_DEFAULTS } from './tpo-settings';
 
 interface Base {
@@ -33,13 +37,13 @@ const bool = (key: string, label: string, hint?: string): TpoField => ({ key, la
 const color = (key: string, label: string, hint?: string): TpoField => ({ key, label, kind: 'color', default: TPO_DEFAULTS[key] ?? '#000000', hint });
 const number = (key: string, label: string, min: number, max: number, step?: number, hint?: string): TpoField => ({ key, label, kind: 'number', default: Number(TPO_DEFAULTS[key]), min, max, step, hint });
 const choice = (key: string, label: string, options: readonly { value: string; label: string }[], hint?: string): TpoField => ({ key, label, kind: 'choice', default: TPO_DEFAULTS[key] ?? '', options, hint });
-const naked = (key: string): TpoField => bool(key, 'Naked Extension', 'Runs right until price trades back to it, not just to the next profile');
+const naked = (key: string): TpoField => bool(key, 'Naked Extension', NAKED_TIP);
 
 export const TPO_SECTIONS: readonly TpoSection[] = [
   {
     title: 'General',
     fields: [
-      { key: 'rowTicks', label: 'Ticks per row', kind: 'ticks', default: 0, hint: 'How much price a row holds. Auto cuts a median day into about fifty rows; MMT uses 500–750 on BTC' },
+      { key: 'rowTicks', label: 'Ticks per row', kind: 'ticks', default: 0, hint: 'How much price a row holds. Auto cuts a median day into about fifty rows' },
       color('profileColor', 'Profile Color', 'Blocks outside the value area'),
       choice(
         'blockMode',
@@ -57,7 +61,8 @@ export const TPO_SECTIONS: readonly TpoSection[] = [
       bool('highlight', 'Highlight start end', 'The open’s block and the close’s block in their own colours'),
       color('startColor', 'Start block color'),
       color('endColor', 'End block color'),
-      bool('hideText', 'Hide Text', 'No POC, VAH, VAL, PH or PL names'),
+      bool('hideText', 'Hide Text', 'No names or prices on the levels'),
+      bool('letters', 'Letters in blocks', 'Each block’s bracket letter, once zoomed in far enough to read'),
       number('spacing', 'Profile spacing', 0, 50, 1, 'Columns between neighbouring profiles'),
     ],
   },
@@ -67,11 +72,15 @@ export const TPO_SECTIONS: readonly TpoSection[] = [
       { key: 'period', label: 'Session Period', kind: 'period', default: '1d', hint: 'One profile a day, week or month, or a session of each day. Sessions need bars of an hour or less' },
       { key: 'sessions', label: 'Custom Sessions', kind: 'sessions', default: TPO_DEFAULTS.sessions ?? '', hint: 'Used by the Custom period, in UTC. An end at or before its start runs past midnight' },
       bool('sessionHeader', 'Session Header', 'Each profile’s session or day written over it'),
+      bool('stats', 'Header stats', 'A few lines over each profile: its shape, range and rotation, and where it opened'),
+      bool('statShape', 'Shape', 'D, P, b or DD: where the brackets sit in the range'),
+      bool('statRange', 'Range and rotation', 'The high to low, and the rotation factor: each bracket’s high and low against the one before, +1 up, −1 down'),
+      bool('statOpen', 'Open and 80% rule', 'Where it opened against the last profile’s value area; the 80% rule once it is back inside for an hour, ✓ once at the far side'),
     ],
   },
   {
     title: 'Point of Control',
-    fields: [bool('poc', 'Show POC'), number('pocWidth', 'Thickness', 1, 6), color('pocColor', 'Profile Color', 'The POC row’s blocks'), color('pocRayColor', 'Ray Color'), naked('nakedPoc')],
+    fields: [bool('poc', 'Show POC'), bool('pocTag', 'TPOC tag', 'The POC named in a tag, apart from the volume POC'), number('pocWidth', 'Thickness', 1, 6), color('pocColor', 'Profile Color', 'The POC row’s blocks'), color('pocRayColor', 'Ray Color'), naked('nakedPoc'), bool('pocScale', 'Naked POC on the price scale', 'The price of each POC not traded back to, the volume POC’s too, while its Naked Extension is on')],
   },
   {
     title: 'Value Area',
@@ -87,7 +96,7 @@ export const TPO_SECTIONS: readonly TpoSection[] = [
   },
   {
     title: 'Single Prints',
-    fields: [bool('singlePrints', 'Show Single Prints', 'Rows only one bracket traded, inside the profile: gaps price tends to come back and fill'), color('singlePrintColor', 'Profile Color'), color('singlePrintRayColor', 'Ray Color'), naked('nakedSinglePrints')],
+    fields: [bool('singlePrints', 'Show Single Prints', 'Rows only one bracket traded, inside the profile: gaps price tends to come back and fill'), color('singlePrintColor', 'Profile Color'), color('singlePrintRayColor', 'Ray Color'), naked('nakedSinglePrints'), bool('spLabels', 'Single print labels', 'Each run’s price range and rows beside it'), bool('tailLabels', 'Tails', 'Two or more single prints at the very low (BT) or high (ST), named with their range')],
   },
   {
     title: 'Poor High Low',
@@ -95,7 +104,16 @@ export const TPO_SECTIONS: readonly TpoSection[] = [
   },
   {
     title: 'Initial Balance',
-    fields: [bool('ib', 'Show Initial Balance'), color('ibColor', 'Color'), number('ibCandles', 'Candle Count', 1, 100, 1, 'Two 30-minute candles: the first hour')],
+    fields: [bool('ib', 'Show Initial Balance'), color('ibColor', 'Color'), number('ibCandles', 'Candle Count', 1, 100, 1, 'Two 30-minute candles: the first hour'), bool('ibTargets', 'IB targets', '1.5× and 2× the range out from the high and the low')],
+  },
+  {
+    title: 'Day Type',
+    fields: [
+      bool('dayType', 'Show Day Type', 'What kind of day each daily profile was: Normal, Non-trend, Normal Variation, Trend, Double Distribution or Neutral, from the initial balance and how far price went past it'),
+      number('dayExt', 'Counts as past it from', 0, 1, 0.05, 'Past the initial balance by less than this share of it counts as not past it'),
+      number('dayTrend', 'Trend day range, in IBs', 1, 10, 0.5, 'A day this many initial balances high, closing in its last quarter that way, is a Trend day'),
+      number('dayNarrow', 'Narrow IB, share of usual', 0, 1, 0.05, 'An initial balance under this share of the last ten days’ is narrow: a Non-trend day when price stays in it'),
+    ],
   },
   {
     title: 'Volume Profile',

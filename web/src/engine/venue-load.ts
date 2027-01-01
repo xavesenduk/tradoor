@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** Fetches the newer exchanges' file (see venue-pack) once, for whoever asks first. */
 // @ts-ignore: to Vite this is the built file's address; the tests' type check takes it for the module.
 import url from './venue-pack.ts?worker&url';

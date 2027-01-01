@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The reader's formulas, run in this worker by the formula module
  * (crates/frost-script-wasm): loaded only when a chart first has one, given bytes
@@ -7,13 +10,16 @@
  */
 import formulaUrl from '../wasm/frost-script/frost-script.wasm?url';
 import type { FormulaDescription, FormulaInput } from './protocol';
+import { readCompared, type Compared } from '../lib/spaghetti';
+import { loadWasm } from '../lib/wasm-load';
 
 interface Exports {
   memory: WebAssembly.Memory;
   fx_alloc(len: number): number;
   fx_free(ptr: number, len: number): void;
-  fx_run(src: number, srcLen: number, inputs: number, inputsLen: number, bars: number, n: number, decimals: number): number;
-  fx_describe(src: number, srcLen: number): number;
+  fx_run(src: number, srcLen: number, inputs: number, inputsLen: number, bars: number, n: number, decimals: number, names: number, namesLen: number, others: number): number;
+  /** With settings, for the coins they choose; without, as the script writes them. */
+  fx_describe(src: number, srcLen: number, inputs?: number, inputsLen?: number): number;
   fx_backtest(src: number, srcLen: number, inputs: number, inputsLen: number, bars: number, n: number, decimals: number, settings: number, settingsLen: number, inner: number, innerN: number, funding: number, fundingN: number): number;
   fx_report_ptr(): number;
   fx_report_len(): number;
@@ -31,6 +37,30 @@ export interface FormulaBars {
   low: Float64Array;
   close: Float64Array;
   volume: Float64Array;
+  /** What market buyers took; -1, or no column at all, where the exchange does not say. */
+  buy?: Float64Array;
+}
+
+/**
+ * Other markets a script reads, as it names them a line each, and their bars
+ * at the chart's times: six columns a market — open, high, low, close, volume,
+ * buyers — NaN where it had no bar. See engine/others.
+ */
+export interface OtherBars {
+  names: string;
+  cols: Float64Array;
+}
+
+/** The columns `fx_run` and `fx_backtest` read, one after another: crates/frost-script-wasm. */
+const COLUMNS = 7;
+
+/** The bars into the module's memory at `ptr`, column by column. */
+function writeBars(x: Exports, ptr: number, bars: FormulaBars, n: number): void {
+  const cols = new Float64Array(x.memory.buffer, ptr, n * COLUMNS);
+  [bars.time, bars.open, bars.high, bars.low, bars.close, bars.volume].forEach((c, k) => cols.set(c.subarray(0, n), k * n));
+  const buy = cols.subarray(6 * n, 7 * n);
+  buy.fill(-1);
+  if (bars.buy) buy.set(bars.buy.subarray(0, n));
 }
 
 let module: Exports | null = null;
@@ -39,9 +69,8 @@ let loading: Promise<Exports> | null = null;
 /** The module, once it is in: null until then, while it loads. */
 export function formulaModule(): Exports | null {
   if (!module && !loading) {
-    loading = WebAssembly.instantiateStreaming(fetch(formulaUrl), {})
-      .catch(async () => WebAssembly.instantiate(await (await fetch(formulaUrl)).arrayBuffer(), {}))
-      .then((r) => (module = r.instance.exports as unknown as Exports))
+    loading = loadWasm<Exports>(formulaUrl)
+      .then((x) => (module = x))
       .finally(() => (loading = null));
   }
   return module;
@@ -77,22 +106,29 @@ function parseError(t: string): { line: number; col: number; message: string } {
 }
 
 /** What it gives for the chart engine: its text and values as they are, or why it did not run. */
-export function runFormula(x: Exports, src: string, inputs: readonly number[], bars: FormulaBars, decimals: number): { meta: string; values: Float64Array } | { error: string } {
+export function runFormula(x: Exports, src: string, inputs: readonly number[], bars: FormulaBars, decimals: number, others: OtherBars | null = null): { meta: string; values: Float64Array } | { error: string } {
   const n = bars.time.length;
+  const names = encoder.encode(others?.names ?? '');
+  const theirs = others?.cols.length ?? 0;
   const result = using(x, src, (sp, sl) => {
     const ip = x.fx_alloc(inputs.length * 8);
-    const bp = x.fx_alloc(n * 6 * 8);
+    const bp = x.fx_alloc(n * COLUMNS * 8);
+    const np = x.fx_alloc(names.length);
+    const op = x.fx_alloc(theirs * 8);
     try {
       new Float64Array(x.memory.buffer, ip, inputs.length).set(inputs);
-      const cols = new Float64Array(x.memory.buffer, bp, n * 6);
-      [bars.time, bars.open, bars.high, bars.low, bars.close, bars.volume].forEach((c, k) => cols.set(c.subarray(0, n), k * n));
-      const ok = x.fx_run(sp, sl, ip, inputs.length, bp, n, Math.max(0, Math.min(12, Math.round(decimals)))) === 1;
+      writeBars(x, bp, bars, n);
+      new Uint8Array(x.memory.buffer, np, names.length).set(names);
+      if (others) new Float64Array(x.memory.buffer, op, theirs).set(others.cols);
+      const ok = x.fx_run(sp, sl, ip, inputs.length, bp, n, Math.max(0, Math.min(12, Math.round(decimals))), np, names.length, op) === 1;
       const meta = text(x);
       // Copied out: the module's memory is written again by the next.
       return ok ? { meta, values: new Float64Array(x.memory.buffer, x.fx_values_ptr(), x.fx_values_len()).slice() } : { error: meta };
     } finally {
       x.fx_free(ip, inputs.length * 8);
-      x.fx_free(bp, n * 6 * 8);
+      x.fx_free(bp, n * COLUMNS * 8);
+      x.fx_free(np, names.length);
+      x.fx_free(op, theirs * 8);
     }
   });
   if ('message' in result) return { error: `error\t${result.line}\t${result.col}\t${result.message}` };
@@ -117,12 +153,11 @@ export function runBacktest(x: Exports, src: string, inputs: readonly number[], 
   const ni = inner?.time.length ?? 0;
   const nf = funding?.time.length ?? 0;
   const result = using(x, src, (sp, sl) => {
-    const sizes = [inputs.length * 8, n * 6 * 8, settings.length * 8, ni * 5 * 8, nf * 2 * 8];
+    const sizes = [inputs.length * 8, n * COLUMNS * 8, settings.length * 8, ni * 5 * 8, nf * 2 * 8];
     const [ip, bp, stp, inp, fp] = sizes.map((b) => x.fx_alloc(b)) as [number, number, number, number, number];
     try {
       new Float64Array(x.memory.buffer, ip, inputs.length).set(inputs);
-      const cols = new Float64Array(x.memory.buffer, bp, n * 6);
-      [bars.time, bars.open, bars.high, bars.low, bars.close, bars.volume].forEach((c, k) => cols.set(c.subarray(0, n), k * n));
+      writeBars(x, bp, bars, n);
       new Float64Array(x.memory.buffer, stp, settings.length).set(settings);
       if (inner && ni > 0) {
         const lower = new Float64Array(x.memory.buffer, inp, ni * 5);
@@ -149,16 +184,31 @@ export function runBacktest(x: Exports, src: string, inputs: readonly number[], 
   return result;
 }
 
+/** The coins a script draws as lines of per cent, its `compare(…)`s, read without running it; or its mistake. */
+export function compareFormula(x: Exports, src: string, inputs: readonly number[]): Compared[] | string {
+  const result = using(x, src, (sp, sl) => {
+    const ip = x.fx_alloc(inputs.length * 8);
+    try {
+      new Float64Array(x.memory.buffer, ip, inputs.length).set(inputs);
+      return { ok: x.fx_describe(sp, sl, ip, inputs.length) === 1, t: text(x) };
+    } finally {
+      x.fx_free(ip, inputs.length * 8);
+    }
+  });
+  if ('message' in result) return result.message;
+  return result.ok ? readCompared(result.t) : parseError(result.t).message;
+}
+
 /** A formula checked, and what it offers: its settings, lines and marks, or the first mistake in it. */
 export function describeFormula(x: Exports, src: string): FormulaDescription {
   const result = using(x, src, (sp, sl) => ({ ok: x.fx_describe(sp, sl) === 1, t: text(x) }));
   if ('message' in result) return { ok: false, ...result };
   if (!result.ok) return { ok: false, ...parseError(result.t) };
-  const d: FormulaDescription & { ok: true } = { ok: true, ownPane: false, inputs: [], plots: [], marks: [], draws: false, strategy: false };
+  const d: FormulaDescription & { ok: true } = { ok: true, ownPane: false, behind: false, inputs: [], plots: [], marks: [], draws: false, strategy: false };
   const kinds = new Set(['number', 'bool', 'colour', 'choice', 'time']);
   for (const row of result.t.split('\n')) {
     const f = row.split('\t');
-    if (f[0] === 'pane') d.ownPane = f[1] === '1';
+    if (f[0] === 'pane') (d.ownPane = f[1] === '1'), (d.behind = f[1] === '2');
     else if (f[0] === 'input') {
       const num = (s?: string) => (s === undefined || s === '' ? undefined : Number(s));
       const kind = (kinds.has(f[7] ?? '') ? f[7] : 'number') as FormulaInput['kind'];

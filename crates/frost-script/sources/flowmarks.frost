@@ -1,0 +1,58 @@
+// Net Taker Flow per Candle
+// Bars whose net taker flow, what market buyers took less what market sellers
+// did, ran past a size, marked where the bar closed: green bought, red sold,
+// the dot a size larger each time the flow doubles the size, and how much it
+// was written beside it. Counted in dollars, or in coins with a size of their
+// own. Net Taker Flow Marks reads the minutes the server records of the markets
+// it follows, two days of them; this reads each bar's own delta, so it reaches
+// as far back as the chart does, on any market. Exact where the exchange reports
+// its buyers, as Binance does; elsewhere estimated from where the bar closed.
+// To add another exchange's flow: delta("bybit-perp") * close("bybit-perp").
+input size = 5000000 min 1000 max 10000000000 "Size of a minute, USD"
+input grow = true "Grow it with the bar's minutes"
+input bought = true "Bought"
+input sold = true "Sold"
+input buyColor = #26a69a "Bought colour"
+input sellColor = #ef5350 "Sold colour"
+input unit = "Dollars" from "Dollars", "Coins" "Counted in"
+input coins = 50 min 0.001 max 1000000000000 step 0.1 "Size of a minute, coins"
+input numbers = true "Sizes beside the dots"
+
+// 2.4M, 516K, 48.2
+fn brief(v) {
+  return v >= 999500000 ? str(v / 1000000000, 1) + "B" : v >= 999500 ? str(v / 1000000, 1) + "M" : v >= 999.5 ? str(v / 1000, 0) + "K" : str(round(v, v >= 100 ? 0 : v >= 1 ? 1 : 3))
+}
+
+inCoins = unit == "Coins"
+threshold = inCoins ? coins : size
+title("Net Taker Flow per Candle · " + brief(threshold) + (inCoins ? " coins" : ""))
+minutes = max(interval / 60000, 1)
+least = grow ? threshold * sqrt(minutes) : threshold
+net = inCoins ? delta() : delta() * close
+times = abs(net) / least
+up = bought and net > 0
+down = sold and net < 0
+// How often the flow doubled the size: 1 past it, 4 from eight times on.
+step = times >= 8 ? 4 : times >= 4 ? 3 : times >= 2 ? 2 : times >= 1 ? 1 : 0
+buys = up ? step : 0
+sells = down ? step : 0
+
+// One plot a size of dot: a plot's width is the same on every bar.
+plot(buys == 1 ? close : na, "Bought", alpha(buyColor, 0.6), 3.5, circles)
+plot(buys == 2 ? close : na, "Bought 2x", alpha(buyColor, 0.6), 5.5, circles)
+plot(buys == 3 ? close : na, "Bought 4x", alpha(buyColor, 0.6), 7.5, circles)
+plot(buys == 4 ? close : na, "Bought 8x", alpha(buyColor, 0.6), 9.5, circles)
+plot(sells == 1 ? close : na, "Sold", alpha(sellColor, 0.6), 3.5, circles)
+plot(sells == 2 ? close : na, "Sold 2x", alpha(sellColor, 0.6), 5.5, circles)
+plot(sells == 3 ? close : na, "Sold 4x", alpha(sellColor, 0.6), 7.5, circles)
+plot(sells == 4 ? close : na, "Sold 8x", alpha(sellColor, 0.6), 9.5, circles)
+
+// Bought over its dot, sold under it. The chart keeps the newest 500.
+if numbers and times >= 1 {
+  if up {
+    label(bar, close, brief(net), color = na, textcolor = buyColor, place = above, size = tiny, box = false)
+  }
+  if down {
+    label(bar, close, brief(-net), color = na, textcolor = sellColor, place = below, size = tiny, box = false)
+  }
+}

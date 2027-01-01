@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * What was done to TPO profiles by hand, as a chart keeps it: `e=t,t;m=t;s=t`
  * — the profiles drawn expanded, those joined to the one before, and where any

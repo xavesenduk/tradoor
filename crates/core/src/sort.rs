@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Two small sorts for code that reaches the browser. The standard library's
 //! weigh 3 to 5 kB of wasm for every type they sort, which came to a tenth of
 //! the engine; these weigh a few dozen bytes.

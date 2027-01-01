@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A market's order flow as the DOM and tape panels read it: every trade with
  * the side that took it, and the order book, kept from the exchange's
@@ -10,7 +13,13 @@ import { OrderFlowHub, bookFromRest, depthUrl, wholeBook, type FlowKind } from '
 import { block, isBlocked, reached } from '../engine/reach';
 import type { BookMsg, PrintMsg, SocketState } from '../engine/streams';
 import { parseMarket, type Venue } from './markets';
+import { Side } from './book-side';
 import { nativeOf } from './native';
+import type { ContractSize } from '../venues/kit';
+import * as kucoin from '../venues/kucoin/contracts';
+import * as mexc from '../venues/mexc/contracts';
+import * as hashkey from '../venues/hashkey/contracts';
+import * as poloniex from '../venues/poloniex/contracts';
 
 const hub = new OrderFlowHub();
 
@@ -22,6 +31,8 @@ const PRINTS_FIRST = 4_096;
 const LINGER_MS = 5 * 60_000;
 /** Book levels kept a side: where the exchange sends only the best so many, and Binance's, whose far levels no DOM scrolls to. */
 const KEEP: Partial<Record<Venue, number>> = { 'binance-spot': 10_000, 'binance-perp': 10_000, 'bybit-spot': 1000, 'bybit-perp': 1000, 'okx-spot': 400, 'okx-perp': 400, 'kraken-spot': 1000, 'bitget-spot': 500, 'bitget-perp': 500, 'aster-spot': 1000, 'aster-perp': 1000, 'bitfinex-spot': 100, 'bitfinex-perp': 100, 'deribit-perp': 1000, 'coinbase-spot': 2000 };
+/** The levels a side worth keeping of a venue's book: all of them where it has no limit here. */
+export const keepOf = (venue: Venue | null): number | undefined => (venue ? KEEP[venue] : undefined);
 /** Pulls and stacks are kept within this share of the price: no DOM scrolls further, and Binance changes levels everywhere. */
 const PULL_REACH = 0.03;
 /** A trade explains a level's shrinking this long after it, or before. */
@@ -98,20 +109,10 @@ export class Prints {
   }
 }
 
-/** One side of a book: size by price. */
-export type Side = Map<number, number>;
+export { Side };
 
-export const bestBid = (bids: Side): number => {
-  let best = Number.NEGATIVE_INFINITY;
-  for (const p of bids.keys()) if (p > best) best = p;
-  return best;
-};
-
-export const bestAsk = (asks: Side): number => {
-  let best = Number.POSITIVE_INFINITY;
-  for (const p of asks.keys()) if (p < best) best = p;
-  return best;
-};
+export const bestBid = (bids: Side): number => bids.best();
+export const bestAsk = (asks: Side): number => asks.best();
 
 /**
  * The step between price levels: the least gap among the best levels,
@@ -119,22 +120,15 @@ export const bestAsk = (asks: Side): number => {
  * worked out from the book rather than looked up.
  */
 export function tickOf(bids: Side, asks: Side): number {
-  const near = (side: Side, desc: boolean) => [...side.keys()].sort((a, b) => (desc ? b - a : a - b)).slice(0, 200);
   let tick = Number.POSITIVE_INFINITY;
-  for (const list of [near(bids, true), near(asks, false)]) {
-    for (let i = 1; i < list.length; i++) {
-      const gap = Math.abs(list[i]! - list[i - 1]!);
+  for (const side of [bids, asks]) {
+    const near = Math.min(side.size, 200);
+    for (let i = 1; i < near; i++) {
+      const gap = Math.abs(side.nth(i) - side.nth(i - 1));
       if (gap > 0 && gap < tick) tick = gap;
     }
   }
   return Number.isFinite(tick) ? Number(tick.toPrecision(6)) : 0;
-}
-
-/** The levels past the best `keep` of a side, dropped: the exchange stops telling of them. */
-export function trim(side: Side, keep: number, bids: boolean): void {
-  if (side.size <= keep) return;
-  const sorted = [...side.keys()].sort((a, b) => (bids ? b - a : a - b));
-  for (let i = keep; i < sorted.length; i++) side.delete(sorted[i]!);
 }
 
 /**
@@ -142,8 +136,8 @@ export function trim(side: Side, keep: number, bids: boolean): void {
  * pulled from a level or stacked onto it — summed by price since it opened.
  */
 export class Book {
-  readonly bids: Side = new Map();
-  readonly asks: Side = new Map();
+  readonly bids = new Side(true);
+  readonly asks = new Side(false);
   /** Whole: a snapshot came, and no change since was missed. */
   synced = false;
   /** The last change's number, where the exchange numbers them. */
@@ -162,10 +156,8 @@ export class Book {
   constructor(readonly keep = Number.POSITIVE_INFINITY) {}
 
   reset(msg: Pick<BookMsg, 'bids' | 'asks' | 'last'>): void {
-    this.bids.clear();
-    this.asks.clear();
-    for (const [p, q] of msg.bids) if (q > 0) this.bids.set(p, q);
-    for (const [p, q] of msg.asks) if (q > 0) this.asks.set(p, q);
+    this.bids.load(msg.bids);
+    this.asks.load(msg.asks);
     this.seq = msg.last;
     this.synced = true;
     this.cachedTick = 0;
@@ -199,8 +191,8 @@ export class Book {
     this.side(this.asks, msg.asks, 'asks', now);
     if (msg.last !== undefined) this.seq = msg.last;
     if (Number.isFinite(this.keep)) {
-      if (this.bids.size > this.keep * 1.25) trim(this.bids, this.keep, true);
-      if (this.asks.size > this.keep * 1.25) trim(this.asks, this.keep, false);
+      if (this.bids.size > this.keep * 1.25) this.bids.keepBest(this.keep);
+      if (this.asks.size > this.keep * 1.25) this.asks.keepBest(this.keep);
     }
     this.uncross(msg.bids.length >= msg.asks.length);
   }
@@ -267,8 +259,7 @@ export class Book {
    */
   private uncross(bidsRight: boolean): void {
     for (let guard = 0; guard < 10_000; guard++) {
-      const bid = bestBid(this.bids);
-      const ask = bestAsk(this.asks);
+      const [bid, ask] = [this.bids.best(), this.asks.best()];
       if (!(bid >= ask)) {
         if (Number.isFinite(bid) && Number.isFinite(ask)) this.mid = (bid + ask) / 2;
         return;
@@ -365,7 +356,7 @@ export class BookSync {
 }
 
 /** An answer from an exchange, through the tradoor server where this network blocks it. */
-async function rest(url: string): Promise<unknown> {
+export async function rest(url: string): Promise<unknown> {
   const host = new URL(url).host;
   if (!isBlocked(host)) {
     try {
@@ -388,47 +379,72 @@ async function rest(url: string): Promise<unknown> {
  * to read the answer. HTX's list of contracts answers no browser, but a bar says
  * both its contracts and its coins, and this month's has traded if any has.
  */
-const CONTRACT: Partial<Record<Venue, { url(native: string): string; coins(body: never): unknown }>> = {
+const CONTRACT: Partial<Record<Venue, ContractSize>> = {
   'okx-perp': {
     url: (native) => `https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(native)}`,
-    coins: (body: { data?: { ctVal?: string }[] }) => body.data?.[0]?.ctVal,
+    read: (body) => Number((body as { data?: { ctVal?: string }[] }).data?.[0]?.ctVal),
+  },
+  'blofin-perp': {
+    url: (native) => `https://openapi.blofin.com/api/v1/market/instruments?instType=SWAP&instId=${encodeURIComponent(native)}`,
+    read: (body) => Number((body as { data?: { contractValue?: string }[] }).data?.[0]?.contractValue),
   },
   'gate-perp': {
     url: (native) => `https://api.gateio.ws/api/v4/futures/usdt/contracts/${encodeURIComponent(native)}`,
-    coins: (body: { quanto_multiplier?: string }) => body.quanto_multiplier,
+    read: (body) => Number((body as { quanto_multiplier?: string }).quanto_multiplier),
   },
   'htx-perp': {
     url: (native) => `https://api.hbdm.com/linear-swap-ex/market/history/kline?contract_code=${encodeURIComponent(native)}&period=1mon&size=1`,
-    coins: (body: { data?: { amount: number; vol: number }[] }) => {
-      const bar = body.data?.[0];
-      return bar && bar.vol > 0 ? (bar.amount / bar.vol).toPrecision(6) : undefined;
+    read: (body) => {
+      const bar = (body as { data?: { amount: number; vol: number }[] }).data?.[0];
+      return bar && bar.vol > 0 ? Number((bar.amount / bar.vol).toPrecision(6)) : 0;
     },
   },
+  'kucoin-perp': kucoin.contractSize,
+  'mexc-perp': mexc.contractSize,
+  'hashkey-perp': hashkey.contractSize,
+  'poloniex-perp': poloniex.contractSize,
 };
 
 /** The coins in one contract, as an exchange's answer says: 1 if it does not. */
-export const coinsPerContract = (venue: Venue, body: unknown): number => Number(CONTRACT[venue]?.coins(body as never)) || 1;
+export const coinsPerContract = (venue: Venue, body: unknown, native = ''): number => CONTRACT[venue]?.read(body, native) || 1;
 
-const contracts = new Map<string, Promise<number>>();
-function contractSize(venue: Venue, native: string): Promise<number> {
+/** Known without asking, as the server knows them (bins/server/src/depth.rs): what a first visit shows waits on no request. */
+const contracts = new Map<string, Promise<number>>([['BTC', 0.01], ['ETH', 0.1], ['SOL', 1]].map(([coin, size]) => [`okx-perp:${coin}-USDT-SWAP`, Promise.resolve(size as number)]));
+/** The coins in one of a market's contracts, asked for once: 1 where sizes are in coins. Fails where the exchange cannot be asked. */
+export function contractSize(venue: Venue, native: string): Promise<number> {
   const contract = CONTRACT[venue];
   if (!contract) return Promise.resolve(1);
   const key = `${venue}:${native}`;
   let size = contracts.get(key);
   if (!size) {
     size = rest(contract.url(native))
-      .then((body) => coinsPerContract(venue, body))
-      .catch(() => {
+      .then((body) => coinsPerContract(venue, body, native))
+      .catch((e: unknown) => {
         contracts.delete(key);
-        return 1;
+        throw e;
       });
     contracts.set(key, size);
   }
   return size;
 }
 
+/**
+ * The same, asked for again until it is told, or `gone` says nobody waits: taken for coins meanwhile, OKX's bitcoin
+ * contracts would read a hundred times their size.
+ */
+export async function contractSizeSurely(venue: Venue, native: string, gone: () => boolean, first = 1_000): Promise<number> {
+  for (let wait = first; !gone(); wait = Math.min(wait * 2, 30_000)) {
+    try {
+      return await contractSize(venue, native);
+    } catch {
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  return 1;
+}
+
 export class Flow {
-  readonly prints = new Prints();
+  readonly prints: Prints;
   readonly book: Book;
   readonly venue: Venue | null;
   state: Record<FlowKind, FlowState> = { prints: 'connecting', book: 'connecting' };
@@ -440,6 +456,9 @@ export class Flow {
   /** Each DOM's count of what traded here, by panel: gone with the flow. */
   readonly tallies = new Map<string, Tally>();
   private offs: (() => void)[] = [];
+  private offPrints: (() => void) | undefined;
+  /** Its sockets are listened to: until then `open` starts whatever is wanted. */
+  private listening = false;
   private native = '';
   private size = 1;
   private closed = false;
@@ -447,10 +466,26 @@ export class Flow {
   private loading = false;
   private batch: PrintMsg[] = [];
 
-  constructor(readonly market: string) {
+  /**
+   * `feed`: a book from elsewhere (a testnet's, from the trade worker) instead of the venue's sockets; it gives back how to stop.
+   * `trades`: whether they are read from the start, or once `withTrades` asks.
+   * `keep`: where the book and the trades are kept, in place of here (the Order Book panel's, in Rust: engine/book-worker).
+   */
+  constructor(
+    readonly market: string,
+    feed?: (flow: Flow) => () => void,
+    private trades = true,
+    keep?: { book: Book; prints: Prints },
+  ) {
     this.venue = parseMarket(market)?.venue ?? null;
-    this.book = new Book(this.venue ? KEEP[this.venue] : undefined);
+    this.prints = keep?.prints ?? new Prints();
+    this.book = keep?.book ?? new Book(keepOf(this.venue));
     this.sync = new BookSync(this.book, !!this.venue && wholeBook(this.venue));
+    if (feed) {
+      this.state = { prints: 'none', book: 'connecting' };
+      this.offs.push(feed(this));
+      return;
+    }
     if (!this.venue || this.venue === 'index') {
       this.state = { prints: 'none', book: 'none' };
       return;
@@ -460,15 +495,23 @@ export class Flow {
 
   private async open(venue: Venue): Promise<void> {
     this.native = await nativeOf(this.market);
-    this.size = await contractSize(venue, this.native);
+    this.size = await contractSizeSurely(venue, this.native, () => this.closed);
     if (this.closed || this.native === '') return;
-    this.offs.push(this.listen(venue, 'prints'));
+    this.listening = true;
+    if (this.trades) this.offPrints = this.listen(venue, 'prints');
     this.offs.push(this.listen(venue, 'book'));
     if (bookFromRest(venue)) {
       this.sync.await();
       // The stream first, so no change between the two is missed.
       setTimeout(() => void this.snapshot(), 500);
     }
+  }
+
+  /** The trades read too, from now on: whoever held it so far wanted the book alone. */
+  withTrades(): void {
+    if (this.trades) return;
+    this.trades = true;
+    if (this.listening) this.offPrints = this.listen(this.venue!, 'prints');
   }
 
   private listen(venue: Venue, kind: FlowKind): () => void {
@@ -563,6 +606,17 @@ export class Flow {
     }
   }
 
+  /** A whole book from a feed: read as the changes since the last, so pulls and stacks show. */
+  feedBook(bids: [number, number][], asks: [number, number][]): void {
+    if (!bids.length && !asks.length) return;
+    const now = Date.now();
+    if (this.book.synced) this.book.replace({ bids, asks }, now);
+    else this.book.reset({ bids, asks, last: undefined });
+    this.state.book = 'live';
+    this.bookAt = now;
+    this.version += 1;
+  }
+
   /** The step between levels; 0 until the book has come. */
   tick(): number {
     return this.book.tick();
@@ -570,6 +624,7 @@ export class Flow {
 
   close(): void {
     this.closed = true;
+    this.offPrints?.();
     for (const off of this.offs) off();
     this.offs = [];
   }
@@ -593,7 +648,7 @@ export function listenPrints(market: string, listener: { print(time: number, pri
   let closed = false;
   void (async () => {
     const native = await nativeOf(market);
-    const size = await contractSize(venue, native);
+    const size = await contractSizeSurely(venue, native, () => closed);
     if (closed || native === '') return;
     off = hub.subscribe(venue, 'prints', native, {
       message: (msg) => {
@@ -610,19 +665,21 @@ export function listenPrints(market: string, listener: { print(time: number, pri
 
 const flows = new Map<string, Entry>();
 
-/** The market's flow, listening from now on; let go with `releaseFlow`. */
-export function holdFlow(market: string): Flow {
+/** The market's flow, listening from now on; let go with `releaseFlow`. `trades`: not for the book alone. */
+export function holdFlow(market: string, trades = true): Flow {
   let entry = flows.get(market);
   if (!entry) {
-    entry = { flow: new Flow(market), users: 0, linger: undefined };
+    entry = { flow: new Flow(market, undefined, trades), users: 0, linger: undefined };
     flows.set(market, entry);
   }
+  if (trades) entry.flow.withTrades();
   clearTimeout(entry.linger);
   entry.users += 1;
   return entry.flow;
 }
 
-export function releaseFlow(flow: Flow): void {
+/** `linger`: how long its sockets stay open for someone to show it again; the heatmap's books, a moment, as each is unticked. */
+export function releaseFlow(flow: Flow, linger = LINGER_MS): void {
   const entry = flows.get(flow.market);
   if (!entry || entry.flow !== flow) return;
   entry.users -= 1;
@@ -630,7 +687,7 @@ export function releaseFlow(flow: Flow): void {
   entry.linger = setTimeout(() => {
     flows.delete(flow.market);
     flow.close();
-  }, LINGER_MS);
+  }, linger);
 }
 
 // ---------------------------------------------------------------- reading trades
@@ -681,12 +738,22 @@ export function recentGroups(prints: Prints, minUsd: number, max: number, scanLi
 export type Where = 'all' | 'above' | 'below';
 const reaches = (where: Where, price: number) => (p: number): boolean => where === 'all' || (where === 'above' ? p > price : p < price);
 
+/** Minutes the server recorded, as volume by price — when each began, and `[price, bought, sold]` at each level — whole up to `until`. */
+export interface Recorded {
+  minutes: readonly { at: number; levels: readonly (readonly [number, number, number])[] }[];
+  until: number;
+}
+
 /** What a DOM shows of trades since it was cleared: by price, bought and sold, and the totals. */
 export class Tally {
   readonly bought = new Map<number, number>();
   readonly sold = new Map<number, number>();
   volume = 0;
   delta = 0;
+  /** Coins times price, summed: over `volume`, the VWAP. */
+  value = 0;
+  /** What traded before this browser listened, from the server; the trades held count from its end. */
+  private recorded: Recorded | null = null;
   high = Number.NEGATIVE_INFINITY;
   low = Number.POSITIVE_INFINITY;
   /** The trades read so far, as a count of all pushed. */
@@ -710,7 +777,7 @@ export class Tally {
     for (; this.cursor < prints.count; this.cursor++) {
       const i = prints.at(this.cursor);
       const time = prints.time[i]!;
-      if (time < this.since || this.cleared(time, prints.price[i]!)) continue;
+      if (time < this.since || (this.recorded && time < this.recorded.until) || this.cleared(time, prints.price[i]!)) continue;
       const buy = prints.buy[i] === 1;
       const usd = prints.qty[i]! * prints.price[i]!;
       if (!this.open || this.open.time !== time || this.open.buy !== buy) this.open = { time, buy, usd: 0, counted: false, idx: [] };
@@ -734,14 +801,24 @@ export class Tally {
   }
 
   private count(prints: Prints, i: number): void {
-    const price = prints.price[i]!;
-    const qty = prints.qty[i]!;
-    const into = prints.buy[i] === 1 ? this.bought : this.sold;
+    this.add(prints.price[i]!, prints.qty[i]!, prints.buy[i] === 1);
+  }
+
+  private add(price: number, qty: number, buy: boolean): void {
+    if (!(qty > 0)) return;
+    const into = buy ? this.bought : this.sold;
     into.set(price, (into.get(price) ?? 0) + qty);
     this.volume += qty;
-    this.delta += prints.buy[i] === 1 ? qty : -qty;
+    this.delta += buy ? qty : -qty;
+    this.value += qty * price;
     if (price > this.high) this.high = price;
     if (price < this.low) this.low = price;
+  }
+
+  /** The server's minutes under the trades held, which count from where those end; null, the trades alone. */
+  load(recorded: Recorded | null, prints: Prints): void {
+    this.recorded = recorded;
+    this.restart(prints);
   }
 
   /** What traded — everywhere, or above or below `price` — forgotten from `now` on. */
@@ -751,9 +828,11 @@ export class Tally {
     if (where !== 'all') this.clears.push({ at: now, above: where === 'above', price });
     else {
       this.since = now;
+      this.recorded = null;
       this.clears = [];
       this.volume = 0;
       this.delta = 0;
+      this.value = 0;
       this.high = Number.NEGATIVE_INFINITY;
       this.low = Number.POSITIVE_INFINITY;
     }
@@ -773,8 +852,17 @@ export class Tally {
     this.sold.clear();
     this.volume = 0;
     this.delta = 0;
+    this.value = 0;
     this.high = Number.NEGATIVE_INFINITY;
     this.low = Number.POSITIVE_INFINITY;
+    for (const m of this.recorded?.minutes ?? []) {
+      if (m.at < since) continue;
+      for (const [price, bought, sold] of m.levels) {
+        if (this.cleared(m.at, price)) continue;
+        this.add(price, bought, true);
+        this.add(price, sold, false);
+      }
+    }
     this.cursor = prints.first;
     this.open = null;
     this.read(prints);

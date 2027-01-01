@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** What a position's numbers come to, worked out as they change: the chart's settings and the journal's forms show the same four. */
 import { Show } from 'solid-js';
 import { money } from './model';
@@ -9,7 +12,7 @@ export function Readout(props: { figures: Figures; hasLegs?: boolean; avgEntry?:
   return (
     <dl class="readout num">
       <div data-tip={props.hasLegs ? 'At the stop, every add and cut on the way filled' : 'What it loses if price reaches the stop'}>
-        <dt>{props.hasLegs ? 'Max loss' : 'Loss at stop'}</dt>
+        <dt>{props.hasLegs ? tl('Max loss') : tl('Loss at stop')}</dt>
         <dd class="bear">{money(-f().loss)}</dd>
       </div>
       <div data-tip="What it makes if price reaches the target">

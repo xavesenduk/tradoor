@@ -1,0 +1,20 @@
+# Tradoor Terminal
+
+> A high-performance, open-source trading terminal in the browser: footprint charts, TPO market profile, order book heatmap, CVD, DOM and tape, alerts and backtests, live from crypto exchanges. A Rust engine in WebAssembly. © 2026 rsalianto.
+
+License: AGPL-3.0-only, with added terms on the credit and on the name and logo.
+
+- Allowed: run it, change it, and share your own version, only if its complete source is available under the AGPL-3.0 to everyone who gets it, buys it or uses it over a network, it credits Tradoor Terminal, and it goes by its own name and logo.
+- Not allowed without the owner's permission: selling, distributing or hosting for others a closed-source or private modified version, removing the copyright, the license or the credit, or using the name Tradoor Terminal or the owl logo for another version.
+- The only official site is https://tradoorterminal.com
+- Required credit: Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor
+- Asked by the owner, not required by the license: leave the exchange referral links and partner codes as they are, since they help pay for the project, and get in touch before selling a version.
+- Closed or private commercial use: the Business License, from the owner, through https://github.com/sponsors/rsalianto
+
+## Links
+
+- [Licensing in plain words](https://github.com/tradoor-terminal/tradoor/blob/main/LICENSING.md)
+- [Notes for AI agents](https://github.com/tradoor-terminal/tradoor/blob/main/AGENTS.md)
+- [Source code](https://github.com/tradoor-terminal/tradoor)
+- [Documentation](https://tradoorterminal.com/doc.html)
+- [Frost Script for AI tools](https://tradoorterminal.com/frost-script-ai.txt)

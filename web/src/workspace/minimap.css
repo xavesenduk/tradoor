@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+/* The minimap: a row along the workspace's foot, or what a dock at the bottom leaves of its own. As tall as
+   dragged (`--mini`, Minimap.tsx), though never most of a small window; the dock's rail beside it as tall as it. */
+.workspace { --mini-h: min(var(--mini, 37px), 40vh); }
+.workspace:has(> .mini):has(> .dock.bottom:not(.empty)) { --mini-h: max(37px, min(var(--mini, 37px), 40vh)); padding-bottom: calc(var(--mini-h) + 3px + var(--dock-room, 0px)); }
+.workspace:has(> .mini):not(:has(> .dock.bottom:not(.empty))) { padding-bottom: calc(var(--mini-h) + 3px); }
+.mini { position: absolute; z-index: 34; right: 0; bottom: 0; display: flex; align-items: center; gap: 6px; height: var(--mini-h); padding: 0 3px 0 8px; border-top: 1px solid var(--border); background: var(--surface); }
+.mini-size { position: absolute; z-index: 2; top: -3px; left: 0; right: 0; height: 6px; cursor: ns-resize; touch-action: none; }
+.mini-size:hover, .mini-size:active { background: color-mix(in oklab, var(--primary) 30%, transparent); }
+.workspace:has(> .mini) > .dock.bottom:not(.empty) { right: auto; max-width: 50%; height: var(--mini-h); }
+.workspace:has(> .mini) > .dock:not(.bottom) { bottom: var(--mini-h); }
+.workspace:has(> .mini) > .dock-fly { bottom: calc(var(--mini-h) + 3px); }
+/* Under a chart of its own: a row of its panel. */
+.mini.under { position: relative; z-index: auto; flex: none; gap: 4px; max-height: 40%; padding-left: 4px; }
+.mini-name, .mini-span { display: inline-flex; flex: none; align-items: center; justify-content: center; font-size: .6875rem; }
+.mini-name { font-weight: 700; }
+.mini-span { min-width: 34px; height: 20px; padding: 0 6px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); font-size: .625rem; }
+.mini-span:hover { border-color: var(--primary); color: var(--text); }
+.mini-name > span, .mini-span > span, .mini-none > span { text-box: trim-both cap alphabetic; }
+.mini-strip { position: relative; flex: 1; min-width: 0; height: 100%; overflow: hidden; touch-action: none; }
+.mini-strip canvas { position: absolute; inset: 0; display: block; pointer-events: none; }
+.mini-none { position: absolute; inset: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--dim); font-size: .6875rem; pointer-events: none; }
+.mini > .iconbtn { flex: none; height: 24px; }
+.mini > .iconbtn.on { color: var(--primary); }
+.mini > .iconbtn + .iconbtn { margin-left: -6px; }
+/* How much of it is on the strip: opens up from its button. */
+.mini-menu { bottom: calc(50% + 13px); left: 4px; min-width: 0; width: max-content; padding: 6px; }
+.mini-steps { display: flex; flex-wrap: wrap; gap: 3px; max-width: 214px; }
+.mini-menu button { justify-content: center; width: auto; min-width: 40px; height: 21px; padding: 0 6px; border: 1px solid var(--border); border-radius: 3px; }
+.mini-menu button.cur { border-color: var(--primary); }
+.mini-menu button.off { color: var(--dim); background: none; opacity: .5; cursor: default; }
+.mini-menu form, .mini-row { display: flex; align-items: center; gap: 3px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+.mini-menu .field { display: inline-flex; align-items: center; flex: 1; min-width: 62px; width: 62px; height: 21px; padding: 0 5px; border: 1px solid var(--border); background: var(--surface-2); font-size: .6875rem; cursor: text; }
+.mini-menu .field:focus-within { border-color: var(--primary); }
+.mini-menu .field > span { flex: 1; min-width: 0; }
+.mini-menu .field.unit { flex: none; width: auto; cursor: pointer; }
+.mini-menu .field :is(input, select) { width: 100%; padding: 0; border: 0; outline: 0; background: none; color: inherit; font: inherit; }
+.mini-menu .field option { background: var(--surface); }
+.mini-row { max-width: 214px; gap: 6px; color: var(--muted); font-size: .6875rem; }
+.mini-row > span:first-child { flex: 1; }
+.mini-row .field { flex: none; width: 56px; min-width: 0; color: var(--text); }
+.mini-row .field.wide { width: 70px; }
+.mini-menu button > span, .mini-menu .field > span, .mini-row > span:not(.field) { text-box: trim-both cap alphabetic; }

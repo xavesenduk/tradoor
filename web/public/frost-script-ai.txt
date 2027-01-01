@@ -1,6 +1,6 @@
 INSTRUCTIONS FOR AN AI: CONVERT A PINE SCRIPT v6 INDICATOR OR STRATEGY TO FROST SCRIPT
 
-You are converting a TradingView Pine Script v6 indicator or strategy into Frost
+You are converting a Pine Script v6 indicator or strategy into Frost
 Script, the indicator and strategy language of tradoor terminal
 (https://tradoorterminal.com), whose strategy tester backtests it. Frost
 Script is close to Pine: it has numbers, texts, lists, functions of your own,
@@ -18,13 +18,16 @@ HOW TO ANSWER
    not be carried over, and why.
 3. Convert all of the indicator, not a part: its lines, labels, tables and
    logic. Leave out only what the list "NOT AVAILABLE" names.
-4. Before answering, check every line against the rules below.
+4. Make every script ready for alerts, whether the Pine one had any or not: see
+   READY FOR ALERTS. Then name the lines an alert can be set on.
+5. Before answering, check every line against the rules below.
 
 HOW A SCRIPT RUNS
 
-- As in Pine: once for every bar, oldest first, top to bottom. Only closed
-  bars: barstate.isconfirmed is always true, and the newest closed bar is the
-  last (islast).
+- As in Pine: once for every bar, oldest first, top to bottom. On a chart the
+  bar still forming is the last (islast) and runs again as prices move, each
+  run from the first bar; alerts and the tester see closed bars only. There is
+  no barstate.isconfirmed: take it as true.
 - Values are numbers (true is 1, false 0, na is no value, a colour is a number
   too), texts in double quotes, and lists. A name keeps one kind: a number, a
   text or a list.
@@ -70,8 +73,12 @@ day week month year     counters that change as a new UTC day, week (from
                         a week's first bar. year is also the year's number.
 hour minute dayofweek dayofmonth monthofyear     UTC; dayofweek 1 is Sunday,
                         2 Monday (as Pine; monday is the constant 2)
-isfirst islast          the first bar, the newest closed bar
+isfirst islast          the first bar, the newest (on a chart, the forming one)
 lastbar                 Pine's last_bar_index
+rightedge               the plot's right edge as a shape's x (no Pine twin):
+                        rightedge - 40 is 40 bar widths in from the price axis,
+                        held there as the chart zooms. For profiles and columns
+                        pinned to the axis: box(rightedge - w, top, rightedge, bottom)
 interval                a bar's length in ms
 tick decimals           the market's price step, and how many decimals a price has
 
@@ -159,7 +166,35 @@ highestbars(x, n) lowestbars(x, n) (0 or less, as Pine)
 highest(n) lowest(n) highestbars(n) lowestbars(n)  read high and low, as Pine's
 pivothigh(left, right) pivotlow(left, right)  or with a value first
 crossover(a, b) crossunder(a, b) cross(a, b)  barssince(c)  valuewhen(c, x)
-changed(x)  cum(x)
+poc, vah, val = profile(length, rows)  the last length bars' volume profile
+  (rows 1 to 500, value area 70%); profile(length, rows) alone is the POC.
+  Worked out natively: use it instead of building a profile in loops, which
+  runs out of time; poc[n] reads the profile as it stood n bars ago.
+changed(x)  cum(x)  cum(x, c) (since the bar c was last true)
+delta() (the bar's market buys less market sells, in coins; delta() * close is
+its net taker flow in dollars)  cvd() cvd(c) (their sum, from 0 again where c)
+
+OTHER MARKETS (a text names one; na where it has no bar; 32 at most)
+
+open high low close volume delta cvd ("bybit-perp"): the chart's coin there;
+("okx-spot:ETH") that coin; ("coinbase-spot:BTCUSD") that market. Pine's
+request.security of another symbol on the chart's timeframe becomes this.
+
+HIGHER TIMEFRAMES (the chart's symbol or another; 8 at most)
+
+open high low close volume ("4h") ("1D") ("1W") ("1M") ("240" = minutes), UTC:
+that timeframe's candle so far, built from the chart's bars; ("1D", n) the one
+n back, closed. request.security(syminfo.tickerid, "D", high) becomes
+high("1D"); with high[1] and lookahead_on, high("1D", 1). Only these five
+values: anything else on a higher timeframe (an ema of daily closes) is
+written by hand from them with state and changed(day). high("1D")[1] is
+its value one chart bar ago, not the day before: use high("1D", 1).
+Another market's: its name, @ and the timeframe: close("bybit-perp@1h"),
+high("okx-spot:ETH@4h", 1), close("binance-spot:ETH@USDT@1D"); its candles
+built from its bars on the chart's timeframe, as the chart's are. A timeframe
+no longer than the chart's is that market's own bars. On a seconds chart
+another market has bars only on Binance spot. request.security("BYBIT:BTCUSDT.P",
+"60", close) becomes close("bybit-perp@1h").
 
 MATHS (anywhere)
 
@@ -175,14 +210,55 @@ plot(value, title, color, width, style, offset)
   plot(x, "X", x > x[1] ? green : red). offset in bars: 26 draws ahead.
 histogram(value, title, color, offset)          plot.style_histogram/columns
 hline(value, title, color, width, style)        dashed unless another style
+candles(open, high, low, close, title, color, wickcolor, bordercolor)
+                                                plotcandle; na colour skips a bar
+ohlc(open, high, low, close, title, color)      plotbar; one candles or ohlc a script
 fill("Title A", "Title B", color)               an opaque colour is shaded
 mark(condition, "Text", above or below, color)  plotshape, plotchar, plotarrow
+alert(condition, "Text")         alert() and alertcondition(): told on a closed
+                                 bar where it holds; the text may be made from
+                                 values ("RSI " + str(r, 1)); 8 at most, each
+                                 counted as a mark
 background(color)                               bgcolor; opaque is shaded
 barcolor(color)                                 barcolor
 pane own                                        overlay=false
+behind()                                        behind_chart=true: once, the whole script
+                                                under the candles; without it, over them
+                                                (one shape alone: behind=true, see SHAPES)
 Each plot, histogram and hline needs its own title (40 characters). At most
 32 lines, 16 fills, 16 marks, 4 backgrounds. plot(x, "T", color=na) draws
 nothing and keeps the values, as display=display.none.
+
+READY FOR ALERTS (every script, always)
+
+A reader sets an alert on a script in two ways: Alerts, Indicator picks a line
+the script draws, by its title, and compares it with a number, a price or
+another line, together with other indicators; Alerts, Script sends what the
+script's own alert() calls say. Only plot, histogram, hline and the close of
+candles or ohlc are lines that can be picked. A mark, label, line, box, table
+cell, background, barcolor or a coin of compare() never is. So, in every script:
+
+1. Each value worth an alert (an average, an oscillator, a band, a trend, a
+   stop) is drawn with plot or histogram, not only written in a label or table.
+   One that would crowd the chart gets color = na: not drawn, still picked.
+2. Each has a short title that says what it is: "Fast EMA", "RSI", "Upper
+   band". Never leave the title out, never "Line 1" or "Plot".
+3. Each signal (what a mark, a buy or sell label or an entry stands for) is a
+   line as well, holding a value only on the bars where it is true:
+     on the price chart   plot(buy ? low : na, "Buy signal", color = na)
+                          plot(sell ? high : na, "Sell signal", color = na)
+     under pane own, with lines from 0 to about 100 as RSI's
+                          plot(buy ? 1 : 0, "Buy signal", color = na)
+   The alert is then: Buy signal, Greater Than, 0. Never draw 1 and 0 on the
+   price chart, nor in a pane of small values as MACD's: the scale makes room
+   for lines not drawn too, and everything else would lie flat. In a pane of
+   small values give the signal an alert() instead.
+4. alert() and alertcondition() of the Pine script become alert(). Each puts an
+   amber mark on the chart, so add none beyond those and rule 3's.
+5. A script that reads another market, as close("bybit-perp") does, cannot be
+   set as an alert. Convert it all the same, and say so after the code. The
+   chart's own higher timeframes, as high("1D"), are fine.
+6. Out of room (32 lines, 8 alerts)? The main signals first; say which were left.
 
 STRATEGIES (at the top level, each once, as plot is)
 
@@ -209,18 +285,77 @@ barsheld                        bars since the entry (na while flat)
 SHAPES (anywhere, as Pine's line.*, label.* and box.*; x is a bar: bar,
 bar - 5, bar + 10 ahead; y a price)
 
-ln = line(x1, y1, x2, y2, color, width, style, extend)
+ln = line(x1, y1, x2, y2, color, width, style, extend, behind)
      style solid dashed dotted; extend none left right both
-lb = label(x, y, text, color, textcolor, place, size, box)
+lb = label(x, y, text, color, textcolor, place, size, box, behind)
      place above below left right center (label_down is above, label_up below);
      size tiny small normal large; box=false is style_none (text alone, in
      color or textcolor)
-bx = box(x1, y1, x2, y2, color, border, width)     y1 top, y2 bottom
+bx = box(x1, y1, x2, y2, color, border, width, behind)     y1 top, y2 bottom
 delete(id)
 set_x1 set_y1 set_x2 set_y2 (id, v)   set_xy1 set_xy2 (id, x, y)
 set_x set_y (id, v) for a label       set_xy(id, x, y)
 set_text(id, text) set_color(id, c) set_textcolor(id, c) set_width(id, w)
 get_x1 get_y1 get_x2 get_y2(id)  get_text(id)
+- behind, on line, label, box and drawing: behind=true draws that one under
+  the candles and leaves the rest over them; behind=false draws that one over
+  them in a script with behind(). Left out, it goes with the script. Always
+  write it by name. It may be a condition, settled as the shape is made.
+- Asked for some shapes behind the candles and not others: behind=true on
+  those, no behind(). Asked for the whole script behind: behind() alone.
+  Pine has only the whole script (behind_chart), so do not add it to a
+  conversion unless asked.
+- plot, histogram, hline, fill, mark and background have no behind: they go
+  with the script. To have a plot behind and a label over: behind() at the
+  top, behind=false on the label.
+
+DRAWING TOOLS (the chart's own, anywhere; a script's cannot be selected or saved)
+
+d = drawing(kind, x1, y1, x2, y2, ..., text, color, width, style, options,
+            behind)
+- kind first, a text written out; then its points, as many as the kind takes:
+  1: horizontal vertical cross ray text circle markup markdown pricelabel flag
+     pin signpost comment avwap avprofile
+  2: trendline rect fib measure disk ellipse regression marker pricenote
+     callout fibtime fibcircles fibfan gannbox gannfan vprofile cyclic
+     timecycles sine
+  3: long short channel triangle rotrect arc curve flat disjoint pitchfork
+     schiff mschiff fibext barspattern
+  4: dcurve abcd tripattern elliott3 elliottwxy   5: xabcd cypher
+  6: elliott5 elliotttri elliottwxyxz   7: headshoulders threedrives
+  2 to 10: path brush
+- text, color, width, style (solid dashed dotted): left out, the tool's own.
+- options: "key=value;key=value", the tool's own settings; a flag is 1 or 0,
+  a colour #ff9800 or #ff980033. Every tool: color width dash fill fillOn.
+  trendline: extendLeft extendRight leftArrow rightArrow middle (a dot)
+    angle priceLabels stats; its text above its middle.
+  horizontal/cross/vertical: priceLabels labelRight; text at the left edge.
+  rect: middle=1 (dashed middle line) extendLeft extendRight; its text top
+    left. One drawing("rect", ..., text="Zone", options="middle=1") rather
+    than a box, a line and a label.
+  text: its words, "\n" a new line; textColor textSize textBg.
+  callout pricenote: textColor textSize textBg. signpost comment: textColor
+    textBg. markup markdown: atBar=1 (under the low, over the high).
+  fib fibext: levels="0,1|0.618,1,#ff9800|1,1" (value,on,color,dash)
+    levelLabels=0 showPrices=0 showLevels=0 levelsAs=percent reverse=1
+    logLevels=1 labelH/textH=left|center|right labelV/textV=top|middle|bottom
+    trendOn trendWidth trendDash; its text shows (textOn=0 hides it).
+  channel: levels as a fib's, fillOn=0. measure: axis=p price only, axis=t
+    time only.
+  long short: points entry, stop, target; sizeBy=risk (account risk
+    riskUnit=%|cash) or sizeBy=margin (margin leverage); lot qtyDecimals
+    compact alwaysStats profitFill stopFill profitLine stopLine;
+    legs="t,64000,50|a,60500,25" (t take profit, c cut loss, a add; price;
+    percent of the entry's size).
+  avwap: source 0 hlc3 1 open 2 high 3 low 4 close 5 hl2 6 ohlc4 7 hlcc4;
+    bands as levels (3 at most), bandMode=pct for percents.
+  vprofile avprofile: rows rowsBy=ticks volume=total|delta valueArea (%)
+    profileOn=0 profileWidth (%) placement=right values valuesColor upColor
+    downColor vaUpColor vaDownColor boxColor scaleLabels; poc vah val devPoc
+    devVa each "on,color,width,dash": poc=1,#ff0000,2,solid.
+- its id takes set_text set_color set_width delete; to move one, delete and
+  draw it again. 50 at most.
+- Pine has no twin: convert line.new/box.new to line/box, not to drawing.
 - Named arguments as Pine's: line(a, b, c, d, color=red, width=2, style=dashed).
 - An id is a number: keep it in a state or a list. delete(na) does nothing.
 - The oldest goes past 500 lines, 500 labels or 200 boxes (max_lines_count).
@@ -250,6 +385,7 @@ str.tostring(x) / (x, "#.##") / (x, format.mintick)   str(x) / str(round(x, 2)) 
 bar_index, last_bar_index          bar, lastbar
 barstate.isfirst / islast          isfirst / islast
 timeframe.change("D"/"W"/"M"/"12M")   changed(day/week/month/year)
+timeframe.change("240")            changed(floor(hour / 4)) (hours that divide a day)
 ta.change(time("W")) != 0          changed(week)
 dayofweek == dayofweek.monday      dayofweek == monday
 timestamp(y, m, d, h, min)         date(y, m, d, h, min)
@@ -275,9 +411,11 @@ table.cell(t, c, r, text, text_color=x, bgcolor=y)   cell(c, r, text, x, y)
 
 NOT AVAILABLE: SAY SO, DO NOT FAKE IT
 
-request.security and any other timeframe or symbol; strategy.* beyond the
-orders above (pyramiding, several named entries at once, partial exits,
-strategy.equity and the trade lists); alert() and alertcondition();
+request.security of anything but open, high, low, close and volume on
+another timeframe (see HIGHER TIMEFRAMES), and delta or cvd on one;
+strategy.* beyond the orders above
+(pyramiding, several named entries at once, partial exits, strategy.equity and
+the trade lists); alert.freq_* (an alert is told once a closed bar);
 timenow and the clock (use the newest bar's time instead); polyline.*;
 matrix.* and map.*; str.* functions other than str.tostring; syminfo.* other
 than the price step; text lists; methods and types of your own; imports.
@@ -324,5 +462,10 @@ if not isna(pl) {
   lowLabel = label(bar - len, pl, swingText("L", move), color = alpha(red, 0.8), textcolor = white, place = below)
   prices.push(pl)
 }
+plot(ph, "Swing high", color = na)
+plot(pl, "Swing low", color = na)
+
+For alerts: "Swing high" and "Swing low" hold a price only on the bar a swing is
+confirmed, so an alert on Swing high, Greater Than, 0 tells of each.
 
 Now convert the Pine Script v6 indicator or strategy I give you next.

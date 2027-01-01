@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The strategy tester's working: the settings as the backtest reads them, the
  * rule builder's rules written as Frost Script, example strategies, and every
@@ -7,6 +10,7 @@
 import type { BacktestResult, StrategyRun } from '../engine/protocol';
 import { TRADE_SIZE } from '../engine/protocol';
 import type { BacktestSettings, BacktestState, Condition, Operand, RuleSet, Rules } from './backtest-state';
+import { inFull } from './format';
 import { parseMarket, symbolOf } from './markets';
 
 export { defaultBacktest, readBacktest } from './backtest-state';
@@ -41,6 +45,23 @@ const FEES: Record<string, [number, number]> = {
   'coinbase-spot': [0.6, 0.4],
   'bitstamp-spot': [0.4, 0.3],
   'bitstamp-perp': [0.05, 0.02],
+  'bingx-spot': [0.1, 0.1],
+  'bingx-perp': [0.05, 0.02],
+  'bitunix-perp': [0.06, 0.02],
+  'blofin-perp': [0.06, 0.02],
+  'upbit-spot': [0.05, 0.05],
+  'bithumb-spot': [0.04, 0.04],
+  'kucoin-spot': [0.1, 0.1],
+  'kucoin-perp': [0.06, 0.02],
+  'cryptocom-spot': [0.075, 0.075],
+  'cryptocom-perp': [0.05, 0.02],
+  'hashkey-spot': [0.12, 0.12],
+  'hashkey-perp': [0.05, 0.02],
+  'mexc-perp': [0.02, 0],
+  'woofi-perp': [0.05, 0.03],
+  'nado-perp': [0.035, 0.01],
+  'poloniex-spot': [0.2, 0.2],
+  'poloniex-perp': [0.075, 0.01],
 };
 
 /** The fees a market is tested with where the tester takes the exchange's: taker, maker, in percent. */
@@ -131,7 +152,8 @@ export function operandLabel(o: Operand): string {
 }
 
 const whole = (v: number, lo = 1, hi = 5000) => Math.min(hi, Math.max(lo, Math.round(v)));
-const plain = (v: number) => (Number.isFinite(v) ? String(Number(v.toFixed(8))) : '0');
+// Eight decimals drop a sum's float noise; of a coin's price under 0.0001, eight figures.
+const plain = (v: number) => (Number.isFinite(v) ? inFull(Number(Math.abs(v) < 1e-4 ? v.toPrecision(8) : v.toFixed(8))) : '0');
 
 /** Where in the rules a setting of their script came from: a set, a rule, its side, and the field. */
 export interface RulePlace {
@@ -739,7 +761,7 @@ export function runOf(t: BacktestState, market: string, script: { source: string
   const source = t.source === 'rules' ? rulesSource(t.rules) : t.source === 'code' ? t.code : (script?.source ?? '');
   if (!source.trim()) return null;
   const name = t.source === 'rules' ? 'Rules' : t.source === 'code' ? 'Code' : (script?.name ?? 'Script');
-  return { name, source, inputs: t.source === 'rules' ? [] : [...t.inputs], settings: settingsOf(t.settings, market, Date.now()), draw: t.draw, funding: t.settings.funding, magnify: t.settings.magnify };
+  return { name, source, inputs: t.source === 'rules' ? [] : [...t.inputs], settings: settingsOf(t.settings, market, Date.now()), draw: t.draw, parts: t.parts, funding: t.settings.funding, magnify: t.settings.magnify };
 }
 
 /**

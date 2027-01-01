@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** Bar lengths each exchange serves, shared by the REST loader and the streams. */
 import type { Venue } from '../lib/markets';
 
@@ -18,9 +21,14 @@ export const INTERVALS: Partial<Record<Venue, Record<string, string>>> = {
 };
 INTERVALS['okx-perp'] = INTERVALS['okx-spot'];
 
+/** The exchange's name for a bar length, or the chart's own where it has none of its own. */
+export const intervalName = (venue: Venue, interval: string): string => INTERVALS[venue]?.[interval] ?? interval;
+/** BloFin's bars all start on UTC boundaries, its weeks on Monday (the same names are in venue-pack). */
+INTERVALS['blofin-perp'] = { '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '6h': '6H', '12h': '12H', '1d': '1D', '1w': '1W', '1M': '1M' };
+
 /** What the newer exchanges lack, or start somewhere other than on the chart's boundaries (their names are in venue-pack). */
 const LONG = ['6h', '12h', '1d', '1w', '1M'];
-const LACKS: Record<string, string[]> = { gate: ['1M'], htx: ['2h', ...LONG], bitfinex: ['2h'], deribit: ['4h', ...LONG], coinbase: ['30m', '2h', '4h', '12h', '1w', '1M'], bitstamp: ['1w', '1M'] };
+const LACKS: Record<string, string[]> = { gate: ['1M'], htx: ['2h', ...LONG], bitfinex: ['2h'], deribit: ['4h', ...LONG], coinbase: ['30m', '2h', '4h', '12h', '1w', '1M'], bitstamp: ['1w', '1M'], 'bingx-spot': ['6h', '12h', '1d', '1w', '1M'], bitunix: ['2h'], upbit: ['2h', '6h', '12h', '1w', '1M'], bithumb: ['2h', '6h', '12h', '1w', '1M'], 'kucoin-spot': ['1w', '1M'], 'kucoin-perp': ['6h', '1w', '1M'], cryptocom: ['6h', '1w', '1M'], hashkey: ['1w', '1M'], mexc: ['2h', '6h', '12h', '1w', '1M'], woofi: ['2h', '6h', '12h', '1w', '1M'], nado: ['30m', '6h', '12h', '1w', '1M'], poloniex: ['1w', '1M'] };
 
 /** Shorter lengths a missing one is folded from, best first; each divides it on UTC boundaries. */
 const DAY = ['4h', '2h', '1h'];
@@ -28,7 +36,7 @@ const FALLBACK: Record<string, string[]> = { '30m': ['15m'], '2h': ['1h'], '4h':
 
 const serves = (venue: Venue, interval: string): boolean => {
   const names = INTERVALS[venue];
-  return names ? !!names[interval] : !LACKS[venue.split('-')[0]!]?.includes(interval);
+  return names ? !!names[interval] : !(LACKS[venue] ?? LACKS[venue.split('-')[0]!])?.includes(interval);
 };
 
 /** The length to ask `venue` for when the chart wants `interval`. */

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The live workspace. Kept in localStorage so the page opens instantly and
  * offline, and on the server so it follows the reader to another browser.
@@ -7,14 +10,19 @@
 import { batch, createSignal } from 'solid-js';
 import { createStore, reconcile, unwrap } from 'solid-js/store';
 import { api, ApiError } from '../lib/api';
-import { identity } from '../lib/owner';
+import { identity, session } from '../lib/owner';
 import { readJson, readPref, writePref } from '../lib/prefs';
-import { defaultWorkspace, panelTimeframe, tabsOf, validate, type ChartPanelState, type LinkColor, type Panel, type SyncState, type WorkspaceDoc } from './model';
-import { TIMEFRAMES } from '../lib/timeframes';
+import { panelTimeframe, tabsOf, validate, type ChartPanelState, type LinkColor, type Panel, type SyncState, type WorkspaceDoc } from './model';
+import { firstWorkspace } from './first';
+import { aheadOf, keepMarkets, merge, merge3, moveTo, pack, sameDoc, unpack } from './desktops';
+import { allTimeframes } from '../lib/timeframes';
 
 const LOCAL_KEY = 'workspace';
 /** Whose the local copy is, written beside it. */
 const LOCAL_OWNER_KEY = 'workspace-owner';
+/** When the copy this browser and the server last agreed on was saved: a local copy of that time holds nothing unsent. `NEW` until they first meet. */
+const AGREED_KEY = 'workspace-agreed';
+const NEW = 'new';
 const SERVER_ID = 'default';
 
 /**
@@ -27,10 +35,37 @@ const SERVER_ID = 'default';
  */
 export const localIsOurs = (stamped: string | null, owner: string): boolean => stamped === null || stamped === owner;
 
-const [doc, setDoc] = createStore<WorkspaceDoc>(
-  (localIsOurs(readPref(LOCAL_OWNER_KEY), identity()) ? validate(readJson(LOCAL_KEY)) : null) ?? defaultWorkspace(),
-);
-export { doc };
+/** The desktop this tab shows: the tab's own across a reload, a new tab opening on the one last used in this browser. */
+const DESKTOP_KEY = 'tradoor:desktop';
+function readSession(): string | null {
+  try {
+    return sessionStorage.getItem(DESKTOP_KEY);
+  } catch {
+    return null;
+  }
+}
+
+const kept = localIsOurs(readPref(LOCAL_OWNER_KEY), identity()) ? validate(readJson(LOCAL_KEY)) : null;
+if (!kept) writePref(AGREED_KEY, NEW);
+/** A browser tradoor was never opened in before, and not signed in. */
+export const newcomer = readPref(LOCAL_KEY) === null && !session();
+const opened = unpack(kept ?? firstWorkspace(), readSession() ?? readPref('desktop'));
+const [doc, setDoc] = createStore<WorkspaceDoc>(opened.doc);
+const [activeDesktop, setActiveDesktop] = createSignal(opened.active);
+export { activeDesktop, doc };
+
+function rememberDesktop(id: string): void {
+  setActiveDesktop(id);
+  writePref('desktop', id);
+  try {
+    sessionStorage.setItem(DESKTOP_KEY, id);
+  } catch {
+    // Blocked: this tab still shows it.
+  }
+}
+
+/** The document as stored: every desktop's layout in its entry. */
+const packed = (): WorkspaceDoc => pack(unwrap(doc), activeDesktop());
 
 /**
  * Charts outside the layout — the training view's — kept beside the workspace
@@ -74,11 +109,39 @@ export function toggleMaximized(id: string): void {
   setMaximized((m) => (m !== null && tabsOf(doc.root, m)?.panels.includes(id) ? null : id));
 }
 
+/** Along the workspace's foot, of whichever chart is in use. */
+export const FOOT = '1';
+/** Where minimaps stand (workspace/Minimap), by this browser: the foot, or under each chart whose id is here. */
+const [minimaps, setMinimaps] = createSignal((readPref('minimap') ?? '').split(' ').filter((w) => w && w !== '0'));
+const keepMinimaps = (at: string[]): void => writePref('minimap', setMinimaps(at.slice(-40)).join(' ') || '0');
+/** Whether one stands there: at the foot, or under that chart. */
+export const minimapAt = (where: string): boolean => minimaps().includes(where);
+/** The charts here with one of their own. */
+export const minimapCharts = (): string[] => minimaps().filter((w) => doc.panels[w]);
+/** One put there or taken away. The foot's is of the chart in use, which would have two of the same with one of its own: it is there or under charts. */
+export const showMinimap = (where: string, on: boolean): void => {
+  const rest = minimaps().filter((w) => w !== where && w !== FOOT);
+  keepMinimaps(!on ? rest : where === FOOT ? [FOOT] : [...rest, where]);
+};
+/** Whether any is to be seen: under a chart since closed, or of another desktop, none is. */
+export const minimapOn = (): boolean => minimapAt(FOOT) || minimapCharts().length > 0;
+/** For a switch of them all: every one here taken away, or the foot's put there. */
+export const switchMinimap = (on = !minimapOn()): void => (on ? showMinimap(FOOT, true) : keepMinimaps(minimaps().filter((w) => w !== FOOT && !doc.panels[w])));
+
 /** Out of sight behind a maximized group. */
 export function behindMaximized(id: string): boolean {
   const m = maximized();
   return m !== null && !tabsOf(doc.root, m)?.panels.includes(id);
 }
+
+/** The tab its group has open, in the layout rather than the dock. */
+export function onShow(p: Panel): boolean {
+  const tabs = tabsOf(doc.root, p.id);
+  return tabs?.active === p.id && !tabs.dock;
+}
+
+/** The docked group slid out over the layout, by its id (workspace/Dock). */
+export const [dockOpen, setDockOpen] = createSignal<string | null>(null);
 
 /** The chart a watchlist that is not linked should drive: the last one used. */
 export function targetChart(): ChartPanelState | null {
@@ -87,7 +150,7 @@ export function targetChart(): ChartPanelState | null {
   if (last?.type === 'chart') return last;
   const charts = Object.values(doc.panels).filter((p): p is ChartPanelState => p.type === 'chart');
   // Before one is used, the first on screen: a chart behind another tab has drawn nothing, not even a price.
-  return charts.find((p) => tabsOf(doc.root, p.id)?.active === p.id) ?? charts[0] ?? null;
+  return charts.find(onShow) ?? charts[0] ?? null;
 }
 
 export const marketOf = (p: Panel): string => (p.link ? doc.links[p.link].market : p.market);
@@ -96,17 +159,24 @@ export const timeframeOf = (p: Panel): string => panelTimeframe(doc.links, p);
 // ---------------------------------------------------------------- changes
 
 let serverVersion = 0;
+/** The last copy this page and the server agreed on: what each side changed since is told against it. */
+let base: WorkspaceDoc | null = null;
 let localTimer: ReturnType<typeof setTimeout> | undefined;
 let serverTimer: ReturnType<typeof setTimeout> | undefined;
 
 function saveLocal(): void {
   clearTimeout(localTimer);
-  writePref(LOCAL_KEY, JSON.stringify(unwrap(doc)));
+  writePref(LOCAL_KEY, JSON.stringify(packed()));
   writePref(LOCAL_OWNER_KEY, identity());
 }
 
 function touched(): void {
-  setDoc('savedAt', Date.now());
+  const now = Date.now();
+  batch(() => {
+    setDoc('savedAt', now);
+    const i = doc.desktops.findIndex((d) => d.id === activeDesktop());
+    if (i >= 0) setDoc('desktops', i, 'savedAt', now);
+  });
   clearTimeout(localTimer);
   localTimer = setTimeout(saveLocal, 300);
   clearTimeout(serverTimer);
@@ -127,8 +197,75 @@ export function saveNow(): void {
 export function update(mutate: (draft: WorkspaceDoc) => void): void {
   const draft = structuredClone(unwrap(doc));
   mutate(draft);
-  setDoc(reconcile(draft));
+  // A reset brings a list of its own, stored-form: open its first.
+  if (!draft.desktops.some((d) => d.id === activeDesktop() && !d.root)) {
+    const next = unpack(draft, activeDesktop());
+    rememberDesktop(next.active);
+    setDoc(reconcile(next.doc));
+  } else {
+    setDoc(reconcile(draft));
+  }
+  rewarm(unwrap(doc));
   touched();
+}
+
+// ---------------------------------------------------------------- desktops
+
+/**
+ * The desktops left lately, newest first: their charts stay parked, bars
+ * loaded and nothing drawn, so going back is instant. Older ones are stopped
+ * and built again when shown. The engine may still let a parked chart go when
+ * it needs the room (engine/worker MAX_PARKED, its graphics budget).
+ */
+const WARM = 2;
+let left: string[] = [];
+let warm = new Set<string>();
+let freeCold: (panelIds: string[]) => void = () => {};
+
+/** Whether a panel off screen belongs to a desktop kept paused, so its chart is kept. */
+export const keptPaused = (panelId: string): boolean => warm.has(panelId);
+/** Told the panels whose desktop stopped being kept: their charts are freed. */
+export const onStopped = (free: (panelIds: string[]) => void): void => void (freeCold = free);
+
+function rewarm(d: WorkspaceDoc): void {
+  left = left.filter((id) => id !== activeDesktop() && d.desktops.some((x) => x.id === id)).slice(0, WARM);
+  const next = new Set(left.flatMap((id) => Object.keys(d.desktops.find((x) => x.id === id)?.panels ?? {})));
+  const cold = [...warm].filter((p) => !next.has(p) && !(p in d.panels));
+  warm = next;
+  if (cold.length > 0) freeCold(cold);
+}
+
+/** Another desktop on screen: this one's charts close, that one's open. Nothing else moves. */
+export function switchDesktop(id: string): void {
+  const draft = structuredClone(unwrap(doc));
+  const from = activeDesktop();
+  if (!moveTo(draft, from, id)) return;
+  left.unshift(from);
+  batch(() => {
+    setMaximized(null);
+    setFocused(null);
+    rememberDesktop(id);
+    // Before the old charts unmount: they ask whether they are kept.
+    rewarm(draft);
+    setDoc(reconcile(draft));
+  });
+  const chart = targetChart();
+  if (chart) focusPanel(chart.id);
+}
+
+/**
+ * Alt and a digit, 0 for the tenth: that desktop. Read by the key's place, so
+ * Shift or a Mac's Option symbol does not matter. A trading key bound to the
+ * same keys is heard first (trade/hotkeys) and wins.
+ */
+export function desktopKey(e: KeyboardEvent): boolean {
+  const digit = /^Digit(\d)$/.exec(e.code)?.[1];
+  if (!digit || !e.altKey || e.ctrlKey || e.metaKey) return false;
+  const d = doc.desktops[digit === '0' ? 9 : Number(digit) - 1];
+  if (!d) return false;
+  e.preventDefault();
+  switchDesktop(d.id);
+  return true;
 }
 
 export function patchPanel(id: string, patch: Partial<Omit<ChartPanelState, 'id' | 'type'>> | Record<string, unknown>): void {
@@ -193,7 +330,7 @@ export function setPanelTimeframe(id: string, timeframe: string): void {
 export function toggleFavoriteTimeframe(timeframe: string): void {
   update((d) => {
     const on = d.timeframes.includes(timeframe);
-    d.timeframes = TIMEFRAMES.map((t) => t.value).filter((tf) => (tf === timeframe ? !on : d.timeframes.includes(tf)));
+    d.timeframes = allTimeframes(d.customTimeframes).filter((tf) => (tf === timeframe ? !on : d.timeframes.includes(tf)));
   });
 }
 
@@ -238,7 +375,8 @@ export function setThemeValue(key: string, value: string | null): void {
 }
 
 export function resetWorkspace(): void {
-  update((d) => Object.assign(d, defaultWorkspace()));
+  // The presets saved by name are no part of a layout (lib/presets).
+  update((d) => Object.assign(d, firstWorkspace(), { desktopsAt: Date.now(), studyDefaults: { '~presets': d.studyDefaults['~presets'] } }));
 }
 
 // ---------------------------------------------------------------- server
@@ -246,10 +384,31 @@ export function resetWorkspace(): void {
 let saving = false;
 let saveAgain = false;
 
-function adopt(server: WorkspaceDoc): void {
-  setDoc(reconcile(server));
+/** A stored copy into the page, on this tab's desktop if it still has it; another open tab's keeps this tab's markets. */
+function open(next: WorkspaceDoc, keep = false): void {
+  // A copy of its own: the page changes what it holds in place, and would change `base` and the other half of a merge with it.
+  const opened = unpack(structuredClone(next), activeDesktop());
+  batch(() => {
+    if (opened.active !== activeDesktop()) {
+      setMaximized(null);
+      rememberDesktop(opened.active);
+    }
+    setDoc(reconcile(keep ? keepMarkets(opened.doc, unwrap(doc)) : opened.doc));
+  });
+  rewarm(unwrap(doc));
+}
+
+/** The server's copy merged with ours; true when ours added to it, and so is still to save. */
+function adopt(server: WorkspaceDoc, keep = false): boolean {
+  const mine = packed();
+  const agreed = readPref(AGREED_KEY);
+  const merged = merge3(mine, server, base, agreed === String(mine.savedAt), agreed === NEW);
+  const ahead = !sameDoc(merged, server);
+  base = server;
+  writePref(AGREED_KEY, ahead ? '' : String(merged.savedAt));
+  open(merged, keep);
   saveLocal();
-  setSaveState('saved');
+  return ahead;
 }
 
 async function saveServer(): Promise<void> {
@@ -261,16 +420,19 @@ async function saveServer(): Promise<void> {
   setSaveState('saving');
   try {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const res = await api.saveWorkspace(SERVER_ID, { name: doc.name, doc: unwrap(doc), version: serverVersion });
+      const sent = structuredClone(packed());
+      const res = await api.saveWorkspace(SERVER_ID, { name: doc.name, doc: sent, version: serverVersion });
       serverVersion = res.version;
       if (!res.conflict) {
+        base = sent;
+        writePref(AGREED_KEY, String(sent.savedAt));
         setSaveState('saved');
         break;
       }
-      // Another tab saved first. The newer copy wins; ours is retried on top of its version.
+      // Another tab saved first. The two merge, desktop by desktop, and what ours adds is retried on top of its version.
       const server = validate(res.doc);
-      if (server && server.savedAt > doc.savedAt) {
-        adopt(server);
+      if (server && !adopt(server, true)) {
+        setSaveState('saved');
         break;
       }
       if (attempt === 1) setSaveState('conflict');
@@ -291,12 +453,12 @@ export async function syncWithServer(): Promise<void> {
     const res = await api.workspace(SERVER_ID);
     serverVersion = res.version;
     const server = validate(res.doc);
-    if (server && server.savedAt > doc.savedAt) adopt(server);
-    else if (!server || server.savedAt < doc.savedAt) void saveServer();
+    if (!server || adopt(server)) void saveServer();
     else setSaveState('saved');
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
       serverVersion = 0;
+      base = null;
       void saveServer();
     } else {
       setSaveState('local');
@@ -304,4 +466,48 @@ export async function syncWithServer(): Promise<void> {
   }
 }
 
+/**
+ * What another PC saved, taken in while this page is open: when it comes back
+ * into view and every half minute while it is in view. Not while a change of
+ * ours waits to be saved: that save meets theirs and the two merge then.
+ */
+async function refresh(): Promise<void> {
+  if (saving || document.visibilityState !== 'visible') return;
+  // A save that did not get through, for want of a connection or since two met twice: once more.
+  if (saveState() === 'local' || saveState() === 'conflict') return saveServer();
+  if (saveState() !== 'saved') return;
+  try {
+    const res = await api.workspace(SERVER_ID, serverVersion);
+    if (res.version === serverVersion || !res.doc || saving || saveState() !== 'saved') return;
+    serverVersion = res.version;
+    const server = validate(res.doc);
+    // This PC keeps the markets on its charts, as another tab does.
+    if (server && adopt(server, true)) void saveServer();
+  } catch {
+    // Offline for a moment: the next look tries again.
+  }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => void refresh());
+  addEventListener('focus', () => void refresh());
+  setInterval(() => void refresh(), 30_000);
+}
+
 addEventListener('pagehide', saveLocal);
+
+// Another tab of this browser saved: its desktops merge into ours as it goes,
+// so the strip stays the same in both and one never saves over the other.
+// Each tab keeps its own markets, so two tabs can watch two.
+addEventListener('storage', (ev: Event) => {
+  // Typed loosely: the tests run where there is no StorageEvent.
+  const e = ev as Event & { key?: string | null; newValue?: string | null };
+  if (e.key !== `tradoor:${LOCAL_KEY}` || !e.newValue) return;
+  let theirs: WorkspaceDoc | null = null;
+  try {
+    theirs = validate(JSON.parse(e.newValue));
+  } catch {
+    return;
+  }
+  if (theirs && aheadOf(theirs, packed())) open(merge(packed(), theirs), true);
+});

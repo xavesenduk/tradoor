@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Watching the exchanges for alerts, so one fires with no browser open.
 //!
 //! The page still watches the prices it holds anyway — that is what makes an
@@ -9,6 +12,7 @@
 //! side notices first wins; the other finds it already stopped and writes
 //! nothing.
 
+use tradoor_limits::Limited;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,42 +22,15 @@ use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tradoor_store::now_ms;
-use tradoor_venues::{MarketRef, Venue};
+use tradoor_venues::{woofi, MarketRef, Venue};
 
 use crate::alerts;
 use crate::catalog::Catalog;
 use crate::dns::Doh;
-use crate::telegram::{self, Telegram};
+use crate::notify::Notifier;
+use crate::telegram;
 use crate::trades::{self, stream_urls};
 
-/// The venues whose trades this server follows, and so the ones whose alerts
-/// fire with no browser open: every one but the indices, which nothing trades.
-const VENUES: [Venue; 24] = [
-    Venue::BinanceSpot,
-    Venue::BinancePerp,
-    Venue::BybitSpot,
-    Venue::BybitPerp,
-    Venue::OkxSpot,
-    Venue::OkxPerp,
-    Venue::BitgetSpot,
-    Venue::BitgetPerp,
-    Venue::HyperliquidPerp,
-    Venue::KrakenSpot,
-    Venue::KrakenPerp,
-    Venue::LighterPerp,
-    Venue::GateSpot,
-    Venue::GatePerp,
-    Venue::AsterSpot,
-    Venue::AsterPerp,
-    Venue::HtxSpot,
-    Venue::HtxPerp,
-    Venue::BitfinexSpot,
-    Venue::BitfinexPerp,
-    Venue::DeribitPerp,
-    Venue::CoinbaseSpot,
-    Venue::BitstampSpot,
-    Venue::BitstampPerp,
-];
 /// How often the alerts to watch are read again.
 const REFRESH: Duration = Duration::from_secs(10);
 const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
@@ -73,6 +50,9 @@ const MAX_SYMBOLS: usize = 200;
 /// price now: Gate's perpetuals open with the last hundred seconds or so, and a
 /// level met and left in that time has not been met.
 const STALE_MS: i64 = 15_000;
+/// How often WOOFi's latest trades are asked for, and how many.
+const POLL: Duration = Duration::from_secs(3);
+const POLL_PAGE: usize = 100;
 
 /// An alert as the watcher needs it: who it belongs to, and when it fires.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,10 +64,31 @@ pub struct Watched {
     pub symbol: String,
     pub condition: String,
     pub price: f64,
+    /// Fires every time, armed again once the price has gone back from the level.
+    pub repeat: bool,
+    pub armed: bool,
+}
+
+/// How far back from its level, as a share of it, the price must go before an
+/// alert firing every time is armed again: a price wavering on the level does
+/// not fire it over and over.
+pub const REARM: f64 = 0.002;
+
+/// Whether `cur` has gone far enough back from `level` to arm an alert of
+/// `condition` again: below it for one that fires going up, above for one going
+/// down, either side for a cross. The page follows the same rule.
+pub fn rearms(condition: &str, level: f64, cur: f64) -> bool {
+    let band = level.abs() * REARM;
+    match condition {
+        "greater" | "crossing_up" => cur <= level - band,
+        "less" | "crossing_down" => cur >= level + band,
+        "crossing" => (cur - level).abs() >= band,
+        _ => false,
+    }
 }
 
 /// Whether a move from `prev` to `cur` meets `condition` at `level`: the rule
-/// the page follows, in TradingView's wording. A cross needs a price on each
+/// the page follows. A cross needs a price on each
 /// side, so the first price only arms it; reaching the level exactly counts.
 pub fn fires(condition: &str, level: f64, prev: Option<f64>, cur: f64) -> bool {
     match condition {
@@ -105,14 +106,22 @@ fn stale(at: i64, now: i64) -> bool {
     at > 0 && now - at > STALE_MS
 }
 
+/// The venues whose trades this server follows, and so the ones whose alerts
+/// fire with no browser open: every one with a trade stream, which leaves out
+/// only the indices, which nothing trades.
+fn venues() -> impl Iterator<Item = Venue> {
+    Venue::ALL.into_iter().filter(|v| !stream_urls(*v).is_empty())
+}
+
 /// Follow every market with an active alert, for as long as the server runs.
-pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>) {
+/// An exchange no alert names opens no socket: its task only waits.
+pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, notify: Option<Arc<Notifier>>) {
     let (tx, rx) = watch::channel(Arc::new(Vec::<Watched>::new()));
     tokio::spawn(refresh(pool.clone(), tx));
-    for venue in VENUES {
-        tokio::spawn(follow(venue, pool.clone(), doh.clone(), catalog.clone(), telegram.clone(), rx.clone()));
+    for venue in venues() {
+        tokio::spawn(follow(venue, pool.clone(), doh.clone(), catalog.clone(), notify.clone(), rx.clone()));
     }
-    tracing::info!(venues = ?VENUES.map(Venue::id), "watching alerts");
+    tracing::info!(venues = ?venues().map(Venue::id).collect::<Vec<_>>(), "watching alerts");
 }
 
 /// The active alerts, read again every few seconds: one added on a phone is
@@ -140,14 +149,27 @@ async fn refresh(pool: deadpool_postgres::Pool, tx: watch::Sender<Arc<Vec<Watche
 
 async fn read(pool: &deadpool_postgres::Pool) -> anyhow::Result<Vec<Watched>> {
     let client = pool.get().await?;
-    let rows = client.query("SELECT id, owner, market, condition, price FROM alert WHERE active ORDER BY id", &[]).await?;
+    // Followed here only for a reader who is someone: signed in, or with a
+    // Telegram chat or Discord account linked, each a real account elsewhere.
+    // A browser id made by a script, with no one to tell, fires in its page.
+    let rows = client
+        .query(
+            "SELECT a.id, a.owner, a.market, a.condition, a.price, a.repeat, a.armed FROM alert a
+             WHERE a.active AND a.condition NOT IN ('rule', 'script')
+               AND (EXISTS (SELECT 1 FROM account c WHERE c.owner = a.owner)
+                    OR EXISTS (SELECT 1 FROM telegram_chat t WHERE t.owner = a.owner)
+                    OR EXISTS (SELECT 1 FROM discord_user d WHERE d.owner = a.owner))
+             ORDER BY a.id",
+            &[],
+        )
+        .await?;
     Ok(rows
         .iter()
         .filter_map(|r| {
             let market: String = r.get(2);
             let m = MarketRef::parse(&market)?;
             (!stream_urls(m.venue).is_empty()).then_some(())?;
-            Some(Watched { id: r.get(0), owner: r.get(1), market, venue: m.venue, symbol: m.symbol, condition: r.get(3), price: r.get(4) })
+            Some(Watched { id: r.get(0), owner: r.get(1), market, venue: m.venue, symbol: m.symbol, condition: r.get(3), price: r.get(4), repeat: r.get(5), armed: r.get(6) })
         })
         .collect())
 }
@@ -163,11 +185,12 @@ fn symbols_of(venue: Venue, alerts: &[Watched]) -> Vec<String> {
 }
 
 /// Keeps one exchange connected while any alert names it.
-async fn follow(venue: Venue, pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>, mut alerts: watch::Receiver<Arc<Vec<Watched>>>) {
+async fn follow(venue: Venue, pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, notify: Option<Arc<Notifier>>, mut alerts: watch::Receiver<Arc<Vec<Watched>>>) {
     let urls = stream_urls(venue);
     if urls.is_empty() {
         return;
     }
+    let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(20)).build().unwrap_or_default();
     let (mut attempt, mut at) = (0, 0);
     loop {
         let url = urls[at % urls.len()];
@@ -179,7 +202,12 @@ async fn follow(venue: Venue, pool: deadpool_postgres::Pool, doh: Arc<Doh>, cata
             }
             continue;
         }
-        match session(venue, url, &symbols, &pool, &doh, &catalog, telegram.as_ref(), &mut alerts).await {
+        let ended = if venue == Venue::WoofiPerp {
+            poll_session(venue, &symbols, &pool, &http, &catalog, notify.as_ref(), &mut alerts).await
+        } else {
+            session(venue, url, &symbols, &pool, &doh, &catalog, notify.as_ref(), &mut alerts).await
+        };
+        match ended {
             Ok(()) => attempt = 0,
             Err(e) => {
                 tracing::warn!(venue = venue.id(), url, error = %e, "alert stream lost");
@@ -198,7 +226,7 @@ async fn session(
     pool: &deadpool_postgres::Pool,
     doh: &Doh,
     catalog: &Catalog,
-    telegram: Option<&Arc<Telegram>>,
+    notify: Option<&Arc<Notifier>>,
     alerts: &mut watch::Receiver<Arc<Vec<Watched>>>,
 ) -> anyhow::Result<()> {
     // OKX and Hyperliquid answer in their own names, so ask in them and keep
@@ -217,8 +245,10 @@ async fn session(
     let (mut heard, mut traded) = (Instant::now(), Instant::now());
     let mut ping = tokio::time::interval(PING);
     ping.reset();
-    // The price before the last, per symbol: a cross needs a price on each side.
-    let mut previous: HashMap<String, f64> = HashMap::new();
+    // Each market's alerts under the exchange's own name for it, so a trade
+    // costs one lookup, and a trade on a market whose alerts have all gone is
+    // passed over without a look at any.
+    let mut markets = Markets::of(venue, &ours, &alerts.borrow_and_update());
     // Alerts already fired here, so a level that stays met is reported once.
     let mut fired: HashSet<i64> = HashSet::new();
     let mut channels = trades::Channels::default();
@@ -240,37 +270,22 @@ async fn session(
                     ws.send(Message::text(answer)).await?;
                 }
                 let text = channels.named(venue, text);
+                let now = now_ms();
                 for (theirs, price, _, _, at) in trades::timed_prints(venue, &text) {
                     traded = Instant::now();
-                    if stale(at, now_ms()) {
+                    if stale(at, now) {
                         continue;
                     }
-                    let symbol = ours.get(&theirs).cloned().unwrap_or(theirs);
-                    let market = format!("{}:{}", venue.id(), symbol);
-                    let prev = previous.insert(symbol, price);
-                    let due: Vec<Watched> = alerts
-                        .borrow()
-                        .iter()
-                        .filter(|a| a.market == market && !fired.contains(&a.id) && fires(&a.condition, a.price, prev, price))
-                        .cloned()
-                        .collect();
-                    for alert in due {
-                        fired.insert(alert.id);
-                        if let Err(e) = trigger(pool, telegram, &alert, price, prev).await {
-                            tracing::warn!(alert = alert.id, error = %e, "recording an alert trigger");
-                        }
+                    if let Some(market) = markets.get_mut(theirs.as_str()) {
+                        traded_at(market, &mut fired, pool, notify, price).await;
                     }
                 }
             }
             changed = alerts.changed() => {
                 changed?;
-                let list = alerts.borrow_and_update().clone();
-                if symbols_of(venue, &list) != symbols {
+                if !alerts_changed(venue, symbols, &ours, alerts, &mut markets, &mut fired) {
                     return Ok(());
                 }
-                // An alert that is gone from the list has stopped: forget it, so
-                // the same id made active again is watched afresh.
-                fired.retain(|id| list.iter().any(|a| a.id == *id));
             }
             _ = ping.tick() => {
                 if let Some(frame) = trades::ping(venue) {
@@ -283,18 +298,198 @@ async fn session(
     }
 }
 
-async fn trigger(pool: &deadpool_postgres::Pool, telegram: Option<&Arc<Telegram>>, alert: &Watched, value: f64, approach: Option<f64>) -> anyhow::Result<()> {
+/// One trade's price on a market with alerts: arms again what has gone back,
+/// fires what it reaches.
+async fn traded_at(market: &mut Market, fired: &mut HashSet<i64>, pool: &deadpool_postgres::Pool, notify: Option<&Arc<Notifier>>, price: f64) {
+    let prev = market.last.replace(price);
+    // An alert firing every time that fired is armed again once the price has gone back.
+    if market.alerts.iter().any(|a| a.repeat && !a.armed) {
+        let back: Vec<i64> = market
+            .alerts
+            .iter_mut()
+            .filter(|a| a.repeat && !a.armed && rearms(&a.condition, a.price, price))
+            .map(|a| {
+                a.armed = true;
+                a.id
+            })
+            .collect();
+        for id in back {
+            if let Err(e) = rearm(pool, id).await {
+                tracing::warn!(alert = id, error = %e, "arming an alert again");
+            }
+        }
+    }
+    // Between the nearest levels nothing can fire: most trades end here.
+    if !market.may_fire(prev, price) {
+        return;
+    }
+    market.fresh = false;
+    let due: Vec<Watched> = market.alerts.iter().filter(|a| a.armed && (a.repeat || !fired.contains(&a.id)) && fires(&a.condition, a.price, prev, price)).cloned().collect();
+    for alert in due {
+        // Once: done for this session. Every time: unarmed until the price goes back.
+        if alert.repeat {
+            if let Some(a) = market.alerts.iter_mut().find(|a| a.id == alert.id) {
+                a.armed = false;
+            }
+        } else {
+            fired.insert(alert.id);
+        }
+        if let Err(e) = trigger(pool, notify, &alert, price, prev).await {
+            tracing::warn!(alert = alert.id, error = %e, "recording an alert trigger");
+        }
+    }
+}
+
+/// The alerts changed. False when the session has to start over: a market
+/// newly wanted needs asking for; one no longer wanted only goes quiet here,
+/// until they are more than the markets still wanted.
+fn alerts_changed(venue: Venue, symbols: &[String], ours: &HashMap<String, String>, alerts: &mut watch::Receiver<Arc<Vec<Watched>>>, markets: &mut Markets, fired: &mut HashSet<i64>) -> bool {
+    let list = alerts.borrow_and_update().clone();
+    let now_wanted = symbols_of(venue, &list);
+    let added = now_wanted.iter().any(|s| !symbols.contains(s));
+    let unused = symbols.iter().filter(|s| !now_wanted.contains(s)).count();
+    if added || unused > now_wanted.len() {
+        return false;
+    }
+    markets.refill(venue, ours, &list);
+    // An alert that is gone from the list has stopped: forget it, so the same
+    // id made active again is watched afresh.
+    fired.retain(|id| list.iter().any(|a| a.id == *id));
+    true
+}
+
+/// WOOFi's alerts, from its latest trades asked for every few seconds:
+/// Orderly's socket turns away whoever has no account there. A trade is
+/// looked at once; the first answer only sets where that starts.
+async fn poll_session(
+    venue: Venue,
+    symbols: &[String],
+    pool: &deadpool_postgres::Pool,
+    http: &reqwest::Client,
+    catalog: &Catalog,
+    notify: Option<&Arc<Notifier>>,
+    alerts: &mut watch::Receiver<Arc<Vec<Watched>>>,
+) -> anyhow::Result<()> {
+    let native = catalog.native_names(venue, symbols).await;
+    let ours: HashMap<String, String> = native.iter().map(|(ours, theirs)| (theirs.clone(), ours.clone())).collect();
+    let asked: Vec<String> = symbols.iter().map(|s| native.get(s).cloned().unwrap_or_else(|| s.clone())).collect();
+    tracing::info!(venue = venue.id(), markets = symbols.len(), "watching alert prices from recent trades");
+    let mut markets = Markets::of(venue, &ours, &alerts.borrow_and_update());
+    let mut fired: HashSet<i64> = HashSet::new();
+    let mut seen: HashMap<String, HashSet<(i64, u64, u64, bool)>> = HashMap::new();
+    let mut every = tokio::time::interval(POLL);
+    loop {
+        tokio::select! {
+            _ = every.tick() => {
+                for theirs in &asked {
+                    let body = http.get(woofi::recent_trades_url(theirs, POLL_PAGE)).send_limited().await?.error_for_status()?.text().await?;
+                    let rows = woofi::parse_recent_trades(&body)?;
+                    let key = |t: &woofi::RecentTrade| (t.at, t.price.to_bits(), t.qty.to_bits(), t.buy);
+                    let now = now_ms();
+                    if let (Some(before), Some(market)) = (seen.get(theirs), markets.get_mut(theirs)) {
+                        // Oldest first, as a socket would have sent them.
+                        for t in rows.iter().rev().filter(|t| !before.contains(&key(t)) && !stale(t.at, now)) {
+                            traded_at(market, &mut fired, pool, notify, t.price).await;
+                        }
+                    }
+                    seen.insert(theirs.clone(), rows.iter().map(key).collect());
+                }
+            }
+            changed = alerts.changed() => {
+                changed?;
+                if !alerts_changed(venue, symbols, &ours, alerts, &mut markets, &mut fired) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// One market's alerts on a socket, and the price before the last.
+struct Market {
+    alerts: Vec<Watched>,
+    /// Their levels, lowest first.
+    levels: Vec<f64>,
+    last: Option<f64>,
+    /// Alerts came or changed since the last trade: the next one looks at all.
+    fresh: bool,
+}
+
+impl Market {
+    /// Whether a move from `prev` to `price` can meet any condition here. A
+    /// level is met only where the move reaches it: a cross needs it between
+    /// the two, and Greater or Less, met before, has fired before. So a move
+    /// that touches no level is passed over, and that is nearly every trade.
+    fn may_fire(&self, prev: Option<f64>, price: f64) -> bool {
+        let Some(prev) = prev else { return true };
+        if self.fresh {
+            return true;
+        }
+        let (lo, hi) = if prev <= price { (prev, price) } else { (price, prev) };
+        let first = self.levels.partition_point(|l| *l < lo);
+        self.levels.get(first).is_some_and(|l| *l <= hi)
+    }
+}
+
+/// A socket's markets, by the exchange's name for each.
+struct Markets(HashMap<String, Market>);
+
+impl Markets {
+    fn of(venue: Venue, ours: &HashMap<String, String>, list: &[Watched]) -> Self {
+        let mut m = Markets(HashMap::new());
+        m.refill(venue, ours, list);
+        m
+    }
+
+    /// The alerts again, each under its market, keeping the prices heard.
+    fn refill(&mut self, venue: Venue, ours: &HashMap<String, String>, list: &[Watched]) {
+        let theirs: HashMap<&str, &str> = ours.iter().map(|(t, o)| (o.as_str(), t.as_str())).collect();
+        for market in self.0.values_mut() {
+            market.alerts.clear();
+        }
+        for a in list.iter().filter(|a| a.venue == venue) {
+            let name = theirs.get(a.symbol.as_str()).copied().unwrap_or(a.symbol.as_str());
+            self.0.entry(name.to_string()).or_insert_with(|| Market { alerts: Vec::new(), levels: Vec::new(), last: None, fresh: true }).alerts.push(a.clone());
+        }
+        self.0.retain(|_, m| !m.alerts.is_empty());
+        for market in self.0.values_mut() {
+            market.levels = market.alerts.iter().map(|a| a.price).collect();
+            market.levels.sort_unstable_by(f64::total_cmp);
+            market.fresh = true;
+        }
+    }
+
+    fn get_mut(&mut self, theirs: &str) -> Option<&mut Market> {
+        self.0.get_mut(theirs)
+    }
+}
+
+async fn rearm(pool: &deadpool_postgres::Pool, id: i64) -> anyhow::Result<()> {
+    pool.get().await?.execute("UPDATE alert SET armed = TRUE WHERE id = $1 AND active AND repeat AND NOT armed", &[&id]).await?;
+    Ok(())
+}
+
+async fn trigger(pool: &deadpool_postgres::Pool, notify: Option<&Arc<Notifier>>, alert: &Watched, value: f64, approach: Option<f64>) -> anyhow::Result<()> {
     let client = pool.get().await?;
     let now = now_ms();
     let Some((fired, _)) = alerts::record_trigger(&client, &alert.owner, alert.id, value, now, approach).await? else { return Ok(()) };
     tracing::info!(alert = alert.id, market = %alert.market, condition = %alert.condition, level = alert.price, value, "alert fired");
-    telegram::notify_fired(telegram, &alert.owner, &fired, value, now, approach).await;
+    telegram::notify_fired(notify, &alert.owner, &fired, &fired.get::<_, String>(1), value, now, approach, None).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alert_firing_every_time_is_armed_again_once_the_price_has_gone_back() {
+        // 0.2% of 50 000 is 100.
+        assert!(!rearms("crossing_up", 50_000.0, 49_950.0) && rearms("crossing_up", 50_000.0, 49_900.0), "below, by the band");
+        assert!(!rearms("greater", 50_000.0, 50_500.0), "still above: not again");
+        assert!(rearms("crossing_down", 50_000.0, 50_100.0) && !rearms("less", 50_000.0, 49_000.0));
+        assert!(rearms("crossing", 50_000.0, 49_900.0) && rearms("crossing", 50_000.0, 50_100.0) && !rearms("crossing", 50_000.0, 50_040.0));
+    }
 
     #[test]
     fn a_level_fires_the_way_the_page_fires_it() {
@@ -342,6 +537,37 @@ mod tests {
         client.execute("DELETE FROM alert WHERE owner = $1", &[&OWNER]).await.unwrap();
     }
 
+    fn watched(id: i64, venue: Venue, symbol: &str, condition: &str, price: f64) -> Watched {
+        Watched { id, owner: "o".into(), market: format!("{}:{symbol}", venue.id()), venue, symbol: symbol.into(), condition: condition.into(), price, repeat: false, armed: true }
+    }
+
+    #[test]
+    fn every_traded_venue_is_watched_bingx_and_blofin_too() {
+        let all: Vec<Venue> = venues().collect();
+        assert!(all.contains(&Venue::BingxPerp) && all.contains(&Venue::BingxSpot) && all.contains(&Venue::BlofinPerp));
+        assert!(!all.contains(&Venue::Index), "nothing trades on an index");
+    }
+
+    #[test]
+    fn a_trade_looks_at_its_markets_alerts_only_when_it_reaches_a_level() {
+        let ours: HashMap<String, String> = [("BTC-USDT".to_string(), "BTCUSDT".to_string())].into();
+        let list = [watched(1, Venue::BlofinPerp, "BTCUSDT", "crossing_up", 100.0), watched(2, Venue::BlofinPerp, "BTCUSDT", "less", 90.0), watched(3, Venue::BingxPerp, "BTCUSDT", "greater", 1.0)];
+        let mut markets = Markets::of(Venue::BlofinPerp, &ours, &list);
+        assert!(markets.get_mut("BTCUSDT").is_none(), "kept under BloFin's own name");
+        let m = markets.get_mut("BTC-USDT").expect("the market");
+        assert_eq!((m.alerts.len(), m.levels.as_slice()), (2, &[90.0, 100.0][..]), "another exchange's alert is not here");
+        assert!(m.may_fire(None, 95.0), "a first price is looked at");
+        assert!(m.may_fire(Some(95.0), 96.0), "fresh alerts are looked at once");
+        m.fresh = false;
+        assert!(!m.may_fire(Some(95.0), 96.0), "between the levels nothing can fire");
+        assert!(m.may_fire(Some(99.0), 101.0) && m.may_fire(Some(91.0), 89.0) && m.may_fire(Some(99.0), 100.0), "reaching or passing a level is looked at");
+        assert!(!m.may_fire(Some(101.0), 150.0), "above every level, moving away");
+        markets.refill(Venue::BlofinPerp, &ours, &list[..1]);
+        assert_eq!(markets.get_mut("BTC-USDT").map(|m| (m.levels.clone(), m.fresh)), Some((vec![100.0], true)));
+        markets.refill(Venue::BlofinPerp, &ours, &[]);
+        assert!(markets.get_mut("BTC-USDT").is_none(), "a market whose alerts are gone is dropped");
+    }
+
     #[test]
     fn a_venue_is_asked_for_each_of_its_markets_once() {
         let alert = |id: i64, venue: Venue, symbol: &str| Watched {
@@ -352,6 +578,8 @@ mod tests {
             symbol: symbol.into(),
             condition: "crossing".into(),
             price: 1.0,
+            repeat: false,
+            armed: true,
         };
         let list = [alert(1, Venue::BinancePerp, "BTCUSDT"), alert(2, Venue::BybitPerp, "SOLUSDT"), alert(3, Venue::BinancePerp, "BTCUSDT"), alert(4, Venue::BinancePerp, "ETHUSDT")];
         assert_eq!(symbols_of(Venue::BinancePerp, &list), ["BTCUSDT", "ETHUSDT"]);

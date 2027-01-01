@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Binance counts an address's calls a minute at a time and answers 429 once
  * they are spent; asked again before the minute turns, it bans the address

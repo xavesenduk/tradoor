@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! The market catalogue a symbol search offers: every tradable spot and
 //! perpetual market on Binance, Bybit, OKX, Bitget, Hyperliquid (trade.xyz's
 //! stocks and indices with its coins), Kraken, Lighter, Gate, Aster, HTX,
-//! Bitfinex, Bitstamp, Deribit and Coinbase (spot alone), with 24h stats, and each
+//! Bitfinex, Bitstamp, BingX, KuCoin, Crypto.com, HashKey, Poloniex, BloFin, Bitunix, MEXC,
+//! WOOFi Pro and Nado (perpetuals alone), Deribit, Coinbase, Upbit and Bithumb
+//! (spot alone), with 24h stats, and each
 //! exchange's own name for it where that is not this app's — and the series
 //! this server works out itself (`indices`).
 //!
@@ -14,6 +19,7 @@
 //! again in the background before it goes stale, so no request waits on the
 //! exchanges for it.
 
+use tradoor_limits::Limited;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,9 +28,12 @@ use axum::body::Bytes;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::Mutex;
-use tradoor_venues::{aster, binance, bitfinex, bitget, bitstamp, bybit, coinbase, deribit, gate, htx, hyperliquid, kraken, lighter, okx, Exchange, Product, Venue};
+use tradoor_venues::{aster, binance, bingx, bitfinex, bitget, bithumb, bitstamp, bitunix, blofin, bybit, coinbase, cryptocom, deribit, gate, hashkey, htx, hyperliquid, kraken, kucoin, lighter, mexc, nado, okx, poloniex, upbit, woofi, Exchange, MarketRef, Product, Venue};
 
 const TTL: Duration = Duration::from_secs(30 * 60);
+/// How often `keep_fresh` reads the lists again: their prices and changes are what the
+/// symbol search shows, and half an hour old was a different market on a wild day.
+const EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// A symbol less its quote, as the page's `coinOf` has it: `BTCUSDT` → `BTC`.
 fn coin_of(symbol: &str) -> &str {
@@ -40,6 +49,11 @@ pub struct Catalog {
     refreshing: Mutex<()>,
     /// The series this server works out, listed under the `index` venue.
     indices: std::sync::OnceLock<Arc<crate::indices::Indices>>,
+    /// Binance's USDT perpetuals and their order rules, by symbol: what training trades. Kept from the last read
+    /// that had them, so a failed refresh leaves the coins tradable.
+    perp_rules: std::sync::RwLock<Arc<HashMap<String, binance::PerpRules>>>,
+    /// Held while the rules alone are read, before the first refresh has them.
+    reading_rules: Mutex<()>,
 }
 
 struct Cached {
@@ -58,7 +72,7 @@ pub struct Wire {
 }
 
 /// The columns of a `wire` row, in order; a row stops at its last non-null.
-const COLUMNS: [&str; 9] = ["symbol", "base", "quote", "priceDecimals", "quoteVolume24h", "lastPrice", "changePct", "native", "name"];
+const COLUMNS: [&str; 10] = ["symbol", "base", "quote", "priceDecimals", "quoteVolume24h", "lastPrice", "changePct", "native", "name", "class"];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,7 +94,7 @@ struct Response<'a> {
 impl Catalog {
     pub fn new(binance_spot_rest: String, doh: &std::sync::Arc<crate::dns::Doh>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder().dns_resolver(doh.resolver()).user_agent(concat!("tradoor/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(30)).build()?;
-        Ok(Self { http, binance_spot_rest, state: Mutex::new(None), refreshing: Mutex::new(()), indices: std::sync::OnceLock::new() })
+        Ok(Self { http, binance_spot_rest, state: Mutex::new(None), refreshing: Mutex::new(()), indices: std::sync::OnceLock::new(), perp_rules: std::sync::RwLock::default(), reading_rules: Mutex::new(()) })
     }
 
     /// Reads the lists now and again before each goes stale, for as long as
@@ -90,7 +104,7 @@ impl Catalog {
         tokio::spawn(async move {
             loop {
                 catalog.refresh(true).await;
-                tokio::time::sleep(TTL - Duration::from_secs(120)).await;
+                tokio::time::sleep(EVERY).await;
             }
         });
     }
@@ -108,7 +122,7 @@ impl Catalog {
     }
 
     async fn text(&self, url: &str) -> Result<String, String> {
-        let resp = self.http.get(url).send().await.map_err(|e| e.to_string())?;
+        let resp = self.http.get(url).send_limited().await.map_err(|e| e.to_string())?;
         let status = resp.status();
         let body = resp.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
@@ -118,7 +132,7 @@ impl Catalog {
     }
 
     async fn post(&self, url: &str, body: &'static str) -> Result<String, String> {
-        let resp = self.http.post(url).header("content-type", "application/json").body(body).send().await.map_err(|e| e.to_string())?;
+        let resp = self.http.post(url).header("content-type", "application/json").body(body).send_limited().await.map_err(|e| e.to_string())?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
@@ -194,6 +208,63 @@ impl Catalog {
                 let (list, tickers) = self.pair(bitstamp::markets_url(), bitstamp::tickers_url()).await?;
                 bitstamp::parse_products(venue, &list, tickers.as_deref()).map_err(err)
             }
+            Exchange::Bingx if venue == Venue::BingxSpot => {
+                let (list, tickers) = self.pair(bingx::spot_symbols_url(), bingx::spot_tickers_url()).await?;
+                bingx::parse_spot(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Bingx => {
+                let (list, tickers) = self.pair(bingx::contracts_url(), bingx::perp_tickers_url()).await?;
+                bingx::parse_perps(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Bitunix => {
+                let (list, tickers) = self.pair(bitunix::pairs_url(), bitunix::tickers_url()).await?;
+                bitunix::parse_perps(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Upbit => {
+                let (list, tickers) = self.pair(upbit::markets_url(), upbit::tickers_url()).await?;
+                upbit::parse_spot(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Bithumb => {
+                let (list, tickers) = self.pair(bithumb::markets_url(), bithumb::tickers_url()).await?;
+                bithumb::parse_spot(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Kucoin if venue == Venue::KucoinSpot => {
+                let (list, tickers) = self.pair(kucoin::spot_symbols_url(), kucoin::spot_tickers_url()).await?;
+                kucoin::parse_spot(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Kucoin => kucoin::parse_perps(&self.text(&kucoin::contracts_url()).await?).map_err(err),
+            Exchange::Cryptocom => {
+                let (list, tickers) = self.pair(cryptocom::instruments_url(), cryptocom::tickers_url()).await?;
+                cryptocom::parse_products(venue, &list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Hashkey => {
+                let (info, tickers) = self.pair(hashkey::info_url(), hashkey::tickers_url()).await?;
+                hashkey::parse_products(venue, &info, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Mexc => {
+                let (list, tickers) = self.pair(mexc::contracts_url(), mexc::tickers_url()).await?;
+                mexc::parse_perps(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Woofi => {
+                let (info, futures) = self.pair(woofi::info_url(), woofi::futures_url()).await?;
+                woofi::parse_perps(&info, futures.as_deref()).map_err(err)
+            }
+            Exchange::Poloniex if venue == Venue::PoloniexSpot => {
+                let (list, tickers) = self.pair(poloniex::spot_symbols_url(), poloniex::spot_tickers_url()).await?;
+                poloniex::parse_spot(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Poloniex => {
+                let (list, tickers) = self.pair(poloniex::contracts_url(), poloniex::perp_tickers_url()).await?;
+                poloniex::parse_perps(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Nado => {
+                let (symbols, tickers) = self.pair(nado::symbols_url(), nado::tickers_url()).await?;
+                nado::parse_perps(&symbols, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Blofin => {
+                let (list, tickers) = self.pair(blofin::instruments_url(), blofin::tickers_url()).await?;
+                blofin::parse_perps(&list, tickers.as_deref()).map_err(err)
+            }
             Exchange::Coinbase => {
                 let (list, stats) = self.pair(coinbase::products_url(), coinbase::stats_url()).await?;
                 coinbase::parse_spot(&list, stats.as_deref()).map_err(err)
@@ -202,7 +273,11 @@ impl Catalog {
                 let base = if venue == Venue::BinanceSpot { self.binance_spot_rest.as_str() } else { binance::PERP_REST };
                 let (info_url, tickers_url) = (binance::exchange_info_url(base, venue), binance::tickers_url(base, venue));
                 let (info, tickers) = tokio::join!(self.text(&info_url), self.text(&tickers_url));
-                binance::parse_products(venue, &info?, tickers.ok().as_deref()).map_err(|e| e.to_string())
+                let info = info?;
+                if venue == Venue::BinancePerp {
+                    self.keep_rules(&info);
+                }
+                binance::parse_products(venue, &info, tickers.ok().as_deref()).map_err(|e| e.to_string())
             }
             Exchange::Bybit => {
                 let tickers = self.text(&bybit::tickers_url(bybit::REST, venue)).await.ok();
@@ -236,10 +311,60 @@ impl Catalog {
                 let native = listed
                     .and_then(|products| products.iter().find(|p| p.symbol == *symbol))
                     .and_then(|p| p.native.clone())
+                    .or_else(|| kraken::once_listed(symbol).filter(|_| venue == Venue::KrakenSpot).map(str::to_string))
                     .unwrap_or_else(|| symbol.clone());
                 (symbol.clone(), native)
             })
             .collect()
+    }
+
+    /// The coin or index a market trades, by its listing.
+    pub async fn base_of(&self, market: &MarketRef) -> Option<String> {
+        self.get().await;
+        let state = self.state.lock().await;
+        let (_, products) = state.as_ref()?.by_venue.iter().find(|(v, _)| *v == market.venue)?;
+        products.iter().find(|p| p.symbol == market.symbol).map(|p| p.base.clone())
+    }
+
+    /// The market a script calls `name` on a chart of `chart` — `bybit-perp`,
+    /// `okx-spot:ETH`, `coinbase-spot@USD` — or none where its venue does not
+    /// list it: the page's `resolveOther` (web/src/lib/other-markets.ts).
+    pub async fn other(&self, name: &str, chart: &MarketRef) -> Option<MarketRef> {
+        self.get().await;
+        let state = self.state.lock().await;
+        other_of(&state.as_ref()?.by_venue, name, chart)
+    }
+
+    /// Binance's USDT perpetuals trading now, by symbol, with their order rules: kept from each refresh, and read
+    /// on their own (one request, not every exchange's lists) when none are kept yet, just after a start.
+    pub async fn perp_rules(&self) -> Arc<HashMap<String, binance::PerpRules>> {
+        let kept = self.kept_rules();
+        if !kept.is_empty() {
+            return kept;
+        }
+        let _one = self.reading_rules.lock().await;
+        let kept = self.kept_rules();
+        if !kept.is_empty() {
+            return kept;
+        }
+        if let Ok(info) = self.text(&binance::exchange_info_url(binance::PERP_REST, Venue::BinancePerp)).await {
+            self.keep_rules(&info);
+        }
+        self.kept_rules()
+    }
+
+    fn kept_rules(&self) -> Arc<HashMap<String, binance::PerpRules>> {
+        self.perp_rules.read().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// The rules in an `exchangeInfo`, kept unless it had none.
+    fn keep_rules(&self, info: &str) {
+        if let Ok(rules) = binance::parse_perp_rules(info)
+            && !rules.is_empty()
+            && let Ok(mut kept) = self.perp_rules.write()
+        {
+            *kept = Arc::new(rules.into_iter().map(|r| (r.symbol.clone(), r)).collect());
+        }
     }
 
     /// Those of `markets` (`bybit-perp:BTCUSDT`) an exchange lists, in their order.
@@ -248,6 +373,14 @@ impl Catalog {
         let state = self.state.lock().await;
         let Some(cached) = state.as_ref() else { return Vec::new() };
         markets.iter().filter(|m| cached.by_venue.iter().flat_map(|(_, p)| p).any(|p| p.market == **m)).cloned().collect()
+    }
+
+    /// What each perpetual that is not a coin follows, by market: `stock`, `index`, `commodity`…
+    pub async fn perp_classes(&self) -> HashMap<String, &'static str> {
+        self.get().await;
+        let state = self.state.lock().await;
+        let Some(cached) = state.as_ref() else { return HashMap::new() };
+        cached.by_venue.iter().flat_map(|(_, p)| p).filter(|p| p.kind == "perp").filter_map(|p| Some((p.market.clone(), p.class?))).collect()
     }
 
     /// The `n` coins with the most turnover over a day on Binance's and Bybit's
@@ -321,6 +454,7 @@ impl Catalog {
             venues.push(VenueStatus { id: venue.id(), label: venue.label(), count: products.len(), error });
             by_venue.push((venue, products));
         }
+        tradoor_venues::catalog::spread_classes(&mut by_venue.iter_mut().flat_map(|(_, p)| p.iter_mut()).collect::<Vec<_>>());
         let updated_at = tradoor_store::now_ms();
         let response = Response { updated_at, venues: venues.iter().collect(), products: by_venue.iter().flat_map(|(_, p)| p).collect() };
         let body = Arc::new(Bytes::from(serde_json::to_vec(&response).expect("catalogue serialises")));
@@ -331,6 +465,45 @@ impl Catalog {
         *self.state.lock().await = Some(Cached { at: Instant::now(), body: body.clone(), wire: Wire { json, brotli: Bytes::from(brotli) }, by_venue });
         body
     }
+}
+
+/// A coin's name with others after it made the same: Binance's `1000SHIB` and Bybit's
+/// `SHIB1000` are one coin, and `1INCH` keeps its 1. The page's `coinOf`.
+fn coin_name(base: &str) -> (&str, &str) {
+    let tens = |s: &str| s.len() >= 3 && s.starts_with('1') && s[1..].bytes().all(|b| b == b'0');
+    let digits = base.len() - base.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if tens(&base[..digits]) && base[digits..].starts_with(|c: char| c.is_ascii_uppercase()) {
+        return (&base[digits..], &base[..digits]);
+    }
+    let name = base.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if tens(&base[name..]) && base[..name].ends_with(|c: char| c.is_ascii_uppercase()) {
+        return (&base[..name], &base[name..]);
+    }
+    (base, "")
+}
+
+fn other_of(by_venue: &[(Venue, Vec<Product>)], name: &str, chart: &MarketRef) -> Option<MarketRef> {
+    let (rest, quote) = name.split_once('@').map_or((name, None), |(r, q)| (r, Some(q)));
+    let (venue, symbol) = rest.split_once(':').map_or((rest, None), |(v, s)| (v, Some(s)));
+    let venue = Venue::parse(venue).filter(|v| v.exchange() != Exchange::Index)?;
+    let of = |v: Venue| by_venue.iter().find(|(x, _)| *x == v).map_or(&[][..], |(_, p)| p.as_slice());
+    let listed = of(venue);
+    if let Some(p) = symbol.and_then(|s| listed.iter().find(|p| p.symbol == s)) {
+        return MarketRef::new(venue, &p.symbol);
+    }
+    let mine = of(chart.venue).iter().find(|p| p.symbol == chart.symbol);
+    // A coin named is taken with or without a multiplier: PEPE finds 1000PEPE.
+    let bare = symbol.is_some();
+    let coin = coin_name(symbol.or(mine.map(|p| p.base.as_str()))?);
+    let quote = quote.or(mine.map(|p| p.quote.as_str()));
+    // The quote asked for, else the chart's, then the dollars in order, then anything.
+    let rank = |p: &Product| if Some(p.quote.as_str()) == quote { 0 } else { ["USDT", "USD", "USDC"].iter().position(|q| *q == p.quote).map_or(4, |i| i + 1) };
+    listed
+        .iter()
+        .filter(|p| if bare { coin_name(&p.base).0 == coin.0 } else { coin_name(&p.base) == coin })
+        // The first of the best; of two alike, the one spelled as the chart's.
+        .min_by_key(|p| (rank(p), p.symbol != chart.symbol))
+        .and_then(|p| MarketRef::new(venue, &p.symbol))
 }
 
 /// The compact catalogue: each venue's markets as rows of `COLUMNS`, the
@@ -360,6 +533,7 @@ fn wire_of(updated_at: i64, venues: &[VenueStatus], by_venue: &[(Venue, Vec<Prod
                         json!(p.change_pct.map(|c| (c * 100.0).round() / 100.0)),
                         json!(p.native),
                         json!(p.name),
+                        json!(p.class),
                     ];
                     while row.last().is_some_and(serde_json::Value::is_null) {
                         row.pop();
@@ -382,6 +556,26 @@ fn compress(plain: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[test]
+    fn a_script_finds_another_market_as_the_page_does() {
+        let product = |venue: Venue, symbol: &str, base: &str, quote: &str| Product { market: format!("{}:{symbol}", venue.id()), venue: venue.id(), symbol: symbol.into(), base: base.into(), quote: quote.into(), kind: "perp", native: None, name: None, price_decimals: None, quote_volume_24h: None, last_price: None, change_pct: None, class: None };
+        let list = [
+            (Venue::BinancePerp, vec![product(Venue::BinancePerp, "BTCUSDT", "BTC", "USDT"), product(Venue::BinancePerp, "1000PEPEUSDT", "1000PEPE", "USDT")]),
+            (Venue::BybitPerp, vec![product(Venue::BybitPerp, "BTCUSDC", "BTC", "USDC"), product(Venue::BybitPerp, "BTCUSDT", "BTC", "USDT"), product(Venue::BybitPerp, "PEPE1000USDT", "PEPE1000", "USDT")]),
+            (Venue::CoinbaseSpot, vec![product(Venue::CoinbaseSpot, "BTCUSDT", "BTC", "USDT"), product(Venue::CoinbaseSpot, "BTCUSD", "BTC", "USD")]),
+        ];
+        let other = |name: &str, chart: &str| other_of(&list, name, &MarketRef::parse(chart).unwrap()).map(|m| m.to_string());
+        assert_eq!(other("bybit-perp", "binance-perp:BTCUSDT").as_deref(), Some("bybit-perp:BTCUSDT"));
+        assert_eq!(other("bybit-perp:BTCUSDC", "binance-perp:BTCUSDT").as_deref(), Some("bybit-perp:BTCUSDC"));
+        assert_eq!(other("coinbase-spot@USD", "binance-perp:BTCUSDT").as_deref(), Some("coinbase-spot:BTCUSD"));
+        assert_eq!(other("bybit-perp", "binance-perp:1000PEPEUSDT").as_deref(), Some("bybit-perp:PEPE1000USDT"));
+        assert_eq!(other("binance-perp:PEPE", "bybit-perp:BTCUSDT").as_deref(), Some("binance-perp:1000PEPEUSDT"));
+        assert_eq!(other("coinbase-spot:ETH", "binance-perp:BTCUSDT"), None);
+        assert_eq!(other("nowhere-perp", "binance-perp:BTCUSDT"), None);
+        assert_eq!([coin_name("1INCH"), coin_name("1000SHIB"), coin_name("SHIB1000"), coin_name("BTC")], [("1INCH", ""), ("SHIB", "1000"), ("SHIB", "1000"), ("BTC", "")]);
+    }
+
     #[test]
     fn a_coin_is_its_symbol_less_the_quote() {
         assert_eq!(super::coin_of("BTCUSDT"), "BTC");

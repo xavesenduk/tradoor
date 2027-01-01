@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! A frame: coloured triangles for the GPU layer, text for the 2D layer.
 
 use crate::color::Color;
@@ -24,13 +27,23 @@ impl Rect {
     }
 }
 
-/// A run of triangles sharing one clip rectangle.
+/// A run of triangles sharing one clip rectangle, or a line's points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Batch {
     pub first: u32,
     pub count: u32,
     pub clip: Option<Rect>,
+    /// `first` and `count` are of `points`: a line this wide through them, in this colour.
+    pub line: Option<(f32, Color)>,
+    /// Sent to the back (`Frame::behind`): drawn from `Frame::ground` on, before all else from there.
+    pub back: bool,
 }
+
+/// The height of a point that is none: a line breaks there.
+pub const GAP: f32 = 1e9;
+
+/// How strong the shade under a line is, of 255: at its foot, and as far from there as the plot is tall.
+const AREA: (f32, f32) = (13.0, 80.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
@@ -57,6 +70,12 @@ pub struct TextCmd {
     pub size: f32,
     /// A filled box behind the text, the way an axis badge is drawn.
     pub background: Option<Color>,
+    /// A box with soft corners and more room: a position's label.
+    pub soft: bool,
+    /// In bold whatever the theme says: a fill badge's B or S.
+    pub bold: bool,
+    /// Under the candles, with the shapes sent there (`behind`).
+    pub back: bool,
     pub clip: Option<Rect>,
 }
 
@@ -74,6 +93,19 @@ pub struct IconCmd {
     pub clip: Option<Rect>,
 }
 
+/// An upright or level dashed line, for a 2D canvas to stroke: hundreds of dashes filled as one path cost
+/// the browser's graphics process more than the rest of the layer together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    /// Its ends, x and y, on the middle of the device pixels it covers.
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub width: f32,
+    pub dash: f32,
+    pub gap: f32,
+    pub color: Color,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
     pub width: f32,
@@ -83,15 +115,68 @@ pub struct Frame {
     /// x, y per vertex, CSS pixels.
     pub positions: Vec<f32>,
     /// r, g, b, a per vertex.
-    pub colors: Vec<u8>,
+    pub colors: Vec<[u8; 4]>,
+    /// The points of long lines, for the graphics chip to widen (`strip`): an eighth of what their triangles take.
+    pub points: Vec<[f32; 2]>,
     pub batches: Vec<Batch>,
     pub texts: Vec<TextCmd>,
     pub icons: Vec<IconCmd>,
+    /// Its dashed lines, under all the rest, where `stroked`.
+    pub strokes: Vec<Stroke>,
+    /// For a 2D canvas: dashed lines, all upright or level, are kept as lines rather than as a rectangle a dash.
+    pub stroked: bool,
     /// Soften slanted drawing lines with a one-pixel fade at their edges. For a
     /// GPU surface, where multisampling alone leaves a thin slanted line
     /// stepped and beaded; a 2D canvas smooths its own edges, and fills a
     /// triangle in one colour, so it is not asked.
     pub smooth: bool,
+    /// The first batch of the candles: what is sent to the back is drawn right before it.
+    pub(crate) ground: usize,
+    /// What is drawn now goes to the back, and something has.
+    pub(crate) behind: bool,
+    pub(crate) sent: bool,
+    /// What is drawn over the texts at the back and crosses them, of the same corners as `batches`: the words are
+    /// on a canvas over the shapes, so it is wiped out of them. Empty on a chart with none at the back.
+    pub cut: Vec<Batch>,
+}
+
+/// Upright marks a pixel or so wide, one a bar. Zoomed out so far that several bars stand on one
+/// pixel column (`crowded`), theirs are drawn as one, as far as they reach together and in the
+/// colour of the last that reached further: a screen of thirty thousand bars has two thousand columns.
+#[derive(Default)]
+pub struct Marks {
+    crowded: bool,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    width: f32,
+    color: Color,
+}
+
+impl Marks {
+    pub fn new(crowded: bool) -> Self {
+        Self { crowded, ..Self::default() }
+    }
+
+    pub fn add(&mut self, f: &mut Frame, x: f32, y0: f32, y1: f32, width: f32, color: Color) {
+        let (top, bottom) = (y0.min(y1), y0.max(y1));
+        if self.crowded && self.width > 0.0 && self.x == x {
+            if top < self.top || bottom > self.bottom {
+                (self.top, self.bottom, self.color) = (self.top.min(top), self.bottom.max(bottom), color);
+            }
+            return;
+        }
+        self.done(f);
+        *self = Self { crowded: self.crowded, x, top, bottom, width, color };
+    }
+
+    /// The one still held, drawn: at the end of them.
+    pub fn done(&mut self, f: &mut Frame) {
+        if self.width > 0.0 {
+            f.crisp_rect(self.x - self.width / 2.0, self.top, self.width, self.bottom - self.top, self.color);
+            self.width = 0.0;
+        }
+    }
 }
 
 impl Frame {
@@ -103,10 +188,21 @@ impl Frame {
         self.background = background;
         self.positions.clear();
         self.colors.clear();
+        self.points.clear();
+        // Every stretch asks after the point before it and the one beyond, the first and the last too.
+        self.points.push([-9.0, GAP]);
         self.batches.clear();
         self.texts.clear();
         self.icons.clear();
-        self.batches.push(Batch { first: 0, count: 0, clip: None });
+        self.strokes.clear();
+        (self.behind, self.sent) = (false, false);
+        self.cut.clear();
+        self.open(None);
+    }
+
+    /// An empty batch for the triangles that come next.
+    fn open(&mut self, clip: Option<Rect>) {
+        self.batches.push(Batch { first: self.vertex_count() as u32, count: 0, clip, line: None, back: self.behind });
     }
 
     pub fn vertex_count(&self) -> usize {
@@ -114,43 +210,126 @@ impl Frame {
     }
 
     pub fn clip(&mut self, clip: Option<Rect>) {
-        let first = self.vertex_count() as u32;
-        let last = self.batches.last_mut().expect("begin() pushes a batch");
+        let last = self.batches.last_mut().unwrap();
         if last.clip == clip {
             return;
         }
         if last.count == 0 {
             last.clip = clip;
         } else {
-            self.batches.push(Batch { first, count: 0, clip });
+            self.open(clip);
         }
     }
 
-    fn vertex(&mut self, x: f32, y: f32, c: Color) {
-        self.positions.extend_from_slice(&[x, y]);
-        self.colors.extend_from_slice(&[c.r, c.g, c.b, c.a]);
-        self.batches.last_mut().expect("begin() pushes a batch").count += 1;
+    /// The price scale to the left: what was drawn left of `split` (the plot)
+    /// moves right by the scale's width, what was right of it (the scale) to the
+    /// left edge. A run clipped to one side moves with its clip; an unclipped
+    /// triangle by its middle, and one across the whole width stays.
+    pub fn swap_sides(&mut self, split: f32) {
+        let width = self.width;
+        let shift = move |lo: f32, hi: f32| if lo < 1.0 && hi > width - 1.0 { 0.0 } else if lo + hi < split * 2.0 { width - split } else { -split };
+        // A clip on one side: the shift for all it holds, the clip moved with it.
+        let side = |clip: &mut Option<Rect>| {
+            let r = clip.as_mut().filter(|r| r.x >= 1.0 || r.right() <= width - 1.0)?;
+            let d = shift(r.x, r.right());
+            r.x += d;
+            Some(d)
+        };
+        for b in &mut self.batches {
+            let whole = side(&mut b.clip);
+            if b.line.is_some() {
+                // A line is the plot's, clipped to it or not.
+                let d = whole.unwrap_or(width - split);
+                for p in &mut self.points[b.first as usize..(b.first + b.count) as usize] {
+                    p[0] += d;
+                }
+                continue;
+            }
+            let (from, to) = (b.first as usize * 2, (b.first + b.count) as usize * 2);
+            for tri in self.positions[from..to].chunks_exact_mut(6) {
+                let d = whole.unwrap_or_else(|| shift(tri[0].min(tri[2]).min(tri[4]), tri[0].max(tri[2]).max(tri[4])));
+                tri[0] += d;
+                tri[2] += d;
+                tri[4] += d;
+            }
+        }
+        for t in &mut self.texts {
+            t.x += side(&mut t.clip).unwrap_or_else(|| {
+                let d = shift(t.x, t.x);
+                // The canvas's edge cut a label half off the plot; now the scale would show the rest.
+                if d > 0.0 && t.clip.is_none() {
+                    t.clip = Some(Rect { x: width - split, y: 0.0, w: split, h: self.height });
+                }
+                d
+            });
+        }
+        for i in &mut self.icons {
+            i.x += side(&mut i.clip).unwrap_or_else(|| shift(i.x, i.x));
+        }
+        for s in &mut self.strokes {
+            let d = shift(s.from.0, s.to.0);
+            s.from.0 += d;
+            s.to.0 += d;
+        }
     }
 
     pub fn triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: Color) {
-        if color.a == 0 {
-            return;
+        if color.a > 0 {
+            self.positions.extend_from_slice(&[a.0, a.1, b.0, b.1, c.0, c.1]);
+            self.ink(color);
         }
-        self.vertex(a.0, a.1, color);
-        self.vertex(b.0, b.1, color);
-        self.vertex(c.0, c.1, color);
+    }
+
+    fn quad(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32), color: Color) {
+        if color.a > 0 {
+            self.four(a, b, c, d);
+            self.ink(color);
+        }
+    }
+
+    /// Four corners as two triangles, `b` and `c` the ones they share, their colour still to come (`ink`).
+    fn four(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) {
+        self.positions.extend_from_slice(&[a.0, a.1, b.0, b.1, c.0, c.1, b.0, b.1, d.0, d.1, c.0, c.1]);
+    }
+
+    /// The colour of the corners stored without one yet: a line's or a shade's thousands in one go.
+    fn ink(&mut self, c: Color) {
+        let n = self.vertex_count();
+        self.batches.last_mut().unwrap().count += (n - self.colors.len()) as u32;
+        self.colors.resize(n, [c.r, c.g, c.b, c.a]);
+    }
+
+    /// `four`, fading from `near` along `a` and `b` to `far` along the other two.
+    fn fade(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32), near: Color, far: Color) {
+        self.four(a, b, c, d);
+        let [near, far] = [near, far].map(|c| [c.r, c.g, c.b, c.a]);
+        self.colors.extend_from_slice(&[near, near, far, near, far, far]);
+        self.batches.last_mut().unwrap().count += 6;
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        self.triangle((x, y), (x + w, y), (x, y + h), color);
-        self.triangle((x + w, y), (x + w, y + h), (x, y + h), color);
+        self.quad((x, y), (x + w, y), (x, y + h), (x + w, y + h), color);
+    }
+
+    /// A rectangle fading from `top` at its upper edge to `bottom` at its lower.
+    pub fn gradient_rect(&mut self, x: f32, y: f32, w: f32, h: f32, top: Color, bottom: Color) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.fade((x, y), (x + w, y), (x, y + h), (x + w, y + h), top, bottom);
     }
 
     pub fn snap(&self, v: f32) -> f32 {
-        (v * self.dpr).round() / self.dpr
+        // A half goes up, as `round` has it for all that shows, which costs the wasm a call.
+        (v * self.dpr + 0.5).floor() / self.dpr
+    }
+
+    /// Where the middle of a level or upright stroke lies for its edges to fall on device pixels.
+    pub fn level(&self, v: f32, width: f32) -> f32 {
+        self.snap(v - width / 2.0) + width / 2.0
     }
 
     /// Edges snapped to device pixels, so a one-pixel line is one device row
@@ -173,14 +352,23 @@ impl Frame {
     }
 
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color) {
+        if color.a > 0 {
+            self.lay((x0, y0), (x1, y1), width);
+            self.ink(color);
+        }
+    }
+
+    /// The corners of a line, its colour still to come (`ink`).
+    fn lay(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), width: f32) {
         let (dx, dy) = (x1 - x0, y1 - y0);
-        let len = dx.hypot(dy);
+        // Pixels, whose squares fit: `hypot` guards against those that do not, at several times the cost.
+        // Straight up or down, as most of a line zoomed far out: its own length.
+        let len = if dx == 0.0 { dy.abs() } else { (dx * dx + dy * dy).sqrt() };
         if len == 0.0 || !len.is_finite() || self.beyond((x0, y0), (x1, y1), width) {
             return;
         }
         let (nx, ny) = (-dy / len * width / 2.0, dx / len * width / 2.0);
-        self.triangle((x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x0 - nx, y0 - ny), color);
-        self.triangle((x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny), color);
+        self.four((x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x0 - nx, y0 - ny), (x1 - nx, y1 - ny));
     }
 
     /// A line with soft edges where `smooth` is on and it is slanted; see `smooth`.
@@ -209,12 +397,7 @@ impl Frame {
             let (ox, oy) = (ux * (core + fade) * side, uy * (core + fade) * side);
             let (a, b) = ((x0 + ix, y0 + iy), (x1 + ix, y1 + iy));
             let (c, d) = ((x0 + ox, y0 + oy), (x1 + ox, y1 + oy));
-            self.vertex(a.0, a.1, solid);
-            self.vertex(b.0, b.1, solid);
-            self.vertex(c.0, c.1, clear);
-            self.vertex(b.0, b.1, solid);
-            self.vertex(d.0, d.1, clear);
-            self.vertex(c.0, c.1, clear);
+            self.fade(a, b, c, d, solid, clear);
         }
     }
 
@@ -237,6 +420,14 @@ impl Frame {
     pub fn dashed_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color, dash: f32, gap: f32) {
         let len = (x1 - x0).hypot(y1 - y0);
         if len == 0.0 || !len.is_finite() {
+            return;
+        }
+        if self.stroked {
+            let w = width.max(1.0 / self.dpr);
+            // Its edges on device pixels, as `crisp_rect` puts them.
+            let middle = |v: f32| (self.snap(v - w / 2.0) + self.snap(v + w / 2.0)) / 2.0;
+            let (from, to) = if x0 == x1 { ((middle(x0), y0), (middle(x0), y1)) } else { ((x0, middle(y0)), (x1, middle(y0))) };
+            self.strokes.push(Stroke { from, to, width: self.snap(w).max(1.0 / self.dpr), dash, gap, color });
             return;
         }
         let (ux, uy) = ((x1 - x0) / len, (y1 - y0) / len);
@@ -296,10 +487,46 @@ impl Frame {
         (t0 < t1).then(|| ((t0 * len / period).floor() * period, t1 * len))
     }
 
+    /// Whether a line of so many points is one for `strip`. A short one is not worth a draw of its own, and one
+    /// seen through shows where its stretches lie over each other.
+    pub fn strips(&self, points: usize, color: Color) -> bool {
+        self.smooth && points > 32 && color.a == 255
+    }
+
+    /// A line through `points`, broken at each `GAP`: the graphics chip makes its corners.
+    pub fn strip(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+        let clip = self.batches.last().unwrap().clip;
+        self.batches.push(Batch { first: self.points.len() as u32, count: points.len() as u32, clip, line: Some((width, color)), back: self.behind });
+        self.open(clip);
+        self.points.extend(points.iter().map(|p| [p.0, p.1]));
+        self.points.push([-9.0, GAP]);
+    }
+
     pub fn polyline(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
-        for w in points.windows(2) {
-            self.line(w[0].0, w[0].1, w[1].0, w[1].1, width, color);
+        if color.a == 0 {
+            return;
         }
+        if self.strips(points.len(), color) {
+            self.strip(points, width, color);
+            return;
+        }
+        for (i, w) in points.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            // Pixel columns side by side, each a stroke up or down: where the next passes the end of this one,
+            // what joins them lies under the two. Half the triangles of a line zoomed far out.
+            if a.0 < b.0
+                && b.0 - a.0 <= width.min(1.0)
+                && i > 0
+                && points[i - 1].0 == a.0
+                && let Some(c) = points.get(i + 2).filter(|c| c.0 == b.0)
+                && a.1 >= b.1.min(c.1) - 0.25
+                && a.1 <= b.1.max(c.1) + 0.25
+            {
+                continue;
+            }
+            self.lay(a, b, width);
+        }
+        self.ink(color);
         // Squares at the joints fill the notch a thick line leaves at each turn.
         if width > 1.5 && points.len() > 2 {
             for &p in &points[1..points.len() - 1] {
@@ -310,7 +537,32 @@ impl Frame {
         }
     }
 
-    /// A band between two lines sampled at the same x positions.
+    /// A stroke as one band, each stretch of it meeting the next edge to edge:
+    /// no piece laid over another, so a see-through colour (a highlighter's)
+    /// is as even along it as across it.
+    pub fn ribbon(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+        let n = points.len();
+        if n < 2 {
+            return;
+        }
+        let half = width / 2.0;
+        let edge = |i: usize| {
+            let (p, q) = (points[i.saturating_sub(1)], points[(i + 1).min(n - 1)]);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let len = dx.hypot(dy).max(f32::EPSILON);
+            let (nx, ny) = (-dy / len * half, dx / len * half);
+            let c = points[i];
+            ((c.0 + nx, c.1 + ny), (c.0 - nx, c.1 - ny))
+        };
+        let mut last = edge(0);
+        for i in 1..n {
+            let next = edge(i);
+            self.triangle(last.0, last.1, next.0, color);
+            self.triangle(next.0, last.1, next.1, color);
+            last = next;
+        }
+    }
+
     /// A line through `points`, its dashes running on across the corners: bars
     /// closer together than a dash would otherwise draw it solid.
     pub fn dashed_polyline(&mut self, points: &[(f32, f32)], width: f32, color: Color, dash: f32, gap: f32) {
@@ -338,15 +590,52 @@ impl Frame {
         }
     }
 
+    /// A band between two lines sampled at the same x positions.
     pub fn band(&mut self, upper: &[(f32, f32)], lower: &[(f32, f32)], color: Color) {
-        for i in 1..upper.len().min(lower.len()) {
-            self.triangle(upper[i - 1], lower[i - 1], upper[i], color);
-            self.triangle(upper[i], lower[i - 1], lower[i], color);
+        if color.a == 0 {
+            return;
+        }
+        let n = upper.len().min(lower.len());
+        let mut j = 0;
+        for i in 1..n {
+            // Of points closer together than two a pixel, one a pixel.
+            if i + 1 < n && (upper[i].0 - upper[j].0).abs() * self.dpr < 0.95 && (upper[i].0 - upper[i - 1].0).abs() * self.dpr < 0.48 {
+                continue;
+            }
+            self.four(upper[j], lower[j], upper[i], lower[i]);
+            j = i;
+        }
+        self.ink(color);
+    }
+
+    /// The ground between a line through `points` and the level `base`, fading towards it: as strong as it gets
+    /// `reach` away. A 2D canvas fills a triangle in one colour, so there it is one shade throughout.
+    pub fn area(&mut self, points: &[(f32, f32)], base: f32, reach: f32, color: Color) {
+        for w in points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a.0 >= b.0 || a.1.max(b.1) >= GAP {
+                continue;
+            }
+            // Cut where it crosses the level, or the two sides of it would be one twisted shape.
+            let share = (a.1 - base) / (a.1 - b.1);
+            let mut from = a;
+            if share > 0.0 && share < 1.0 {
+                from = (a.0 + (b.0 - a.0) * share, base);
+                self.four(a, (a.0, base), from, from);
+            }
+            self.four(from, (from.0, base), b, (b.0, base));
+        }
+        let (least, each) = if self.smooth { (AREA.0, (AREA.1 - AREA.0) / reach) } else { ((AREA.0 + AREA.1) / 2.0, 0.0) };
+        let first = self.colors.len();
+        self.ink(color);
+        for (c, p) in self.colors[first..].iter_mut().zip(self.positions[first * 2..].chunks_exact(2)) {
+            c[3] = (f32::from(color.a) / 255.0 * (least + (p[1] - base).abs() * each)) as u8;
         }
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
-        let segments = ((r * 2.5) as usize).clamp(8, 32);
+        // Eight sides read as an octagon past a few pixels across.
+        let segments = ((r * 4.0) as usize).clamp(8, 40);
         let turn = rotation(segments);
         let mut at = (1.0, 0.0);
         for _ in 0..segments {
@@ -358,7 +647,7 @@ impl Frame {
 
     /// A circle's outline, for marking the one under the pointer.
     pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, color: Color) {
-        let segments = ((r * 2.5) as usize).clamp(8, 32);
+        let segments = ((r * 4.0) as usize).clamp(8, 40);
         let turn = rotation(segments);
         let (inner, outer) = ((r - width / 2.0).max(0.1), r + width / 2.0);
         let mut at = (1.0f32, 0.0f32);
@@ -372,16 +661,128 @@ impl Frame {
     }
 
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, color: Color) {
-        let (l, r, t, b) = (x.min(x + w), x.max(x + w), y.min(y + h), y.max(y + h));
-        self.hline(l, r, t, width, color);
-        self.hline(l, r, b, width, color);
-        self.vline(l, t, b, width, color);
-        self.vline(r, t, b, width, color);
+        let (r, b) = (x + w, y + h);
+        self.hline(x, r, y, width, color);
+        self.hline(x, r, b, width, color);
+        self.vline(x, y, b, width, color);
+        self.vline(r, y, b, width, color);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn text(&mut self, x: f32, y: f32, text: impl Into<String>, color: Color, align: Align, baseline: Baseline, size: f32, background: Option<Color>, clip: Option<Rect>) {
-        self.texts.push(TextCmd { x, y, text: text.into(), color, align, baseline, size, background, clip });
+        self.texts.push(TextCmd { x, y, text: text.into(), color, align, baseline, size, background, soft: false, bold: false, back: self.behind, clip });
+    }
+
+    /// Text in a box of its own, with soft corners: a position's label.
+    #[allow(clippy::too_many_arguments)]
+    pub fn boxed(&mut self, x: f32, y: f32, text: impl Into<String>, color: Color, align: Align, baseline: Baseline, size: f32, background: Color, clip: Option<Rect>) {
+        self.texts.push(TextCmd { x, y, text: text.into(), color, align, baseline, size, background: Some(background), soft: true, bold: false, back: self.behind, clip });
+    }
+
+    /// Empties those of the first `written` texts that reach into `b`, whole: half a number says
+    /// another number. `share` is the font's character width for its size.
+    pub fn clear_texts(&mut self, written: usize, b: Rect, share: f32) {
+        for t in self.texts.iter_mut().take(written) {
+            // Where its middle is from the point it is set at, in sizes, and its left, in widths.
+            let y = t.y + (0.5 - 0.5 * f32::from(t.baseline as u8)) * t.size;
+            // Most are of other rows: their width is not asked for.
+            if (y - b.y - b.h / 2.0).abs() < (b.h + t.size) / 2.0 {
+                let w = tradoor_core::format::letters(&t.text) as f32 * t.size * share;
+                let x = t.x - 0.5 * f32::from(t.align as u8) * w;
+                if x + w > b.x && x < b.right() {
+                    t.text.clear();
+                }
+            }
+        }
+    }
+
+    /// All drawn from here on, the candles first, goes over what is sent to the back.
+    pub fn ground(&mut self, clip: Rect) {
+        self.open(Some(clip));
+        self.ground = self.batches.len() - 1;
+    }
+
+    /// Whether what comes next goes to the back, over what is there already: marked here, put in order once (`settle`).
+    pub fn behind(&mut self, on: bool) {
+        if self.behind != on {
+            (self.behind, self.sent) = (on, true);
+            self.open(self.batches[self.batches.len() - 1].clip);
+        }
+    }
+
+    /// Put the batches in the order they are drawn, what is sent to the back right before the candles: they alone
+    /// move, not a corner of theirs. And find what crosses the words there (`cut`). `share`: a letter's width, in
+    /// sizes. Nothing to do on a chart with nothing at the back.
+    pub fn settle(&mut self, share: f32) {
+        if !self.sent {
+            return;
+        }
+        let all = std::mem::take(&mut self.batches);
+        if self.texts.iter().any(|t| t.back) {
+            self.cross(&all, share);
+            self.cut = std::mem::take(&mut self.batches);
+        }
+        for pass in 0..3 {
+            for (i, b) in all.iter().enumerate() {
+                if pass == if i < self.ground { 0 } else { 2 - usize::from(b.back) } {
+                    self.batches.push(*b);
+                }
+            }
+        }
+    }
+
+    /// What of `all` crosses the texts at the back. The plot is told off in narrow columns, each with how far up and
+    /// down the words in it reach, so each shape is asked about once, not once a text. One caught that only passes
+    /// near is no harm: it wipes nothing but words it covers.
+    fn cross(&mut self, all: &[Batch], share: f32) {
+        const COLUMN: f32 = 8.0;
+        let mut reach = vec![(GAP, -GAP); (self.width / COLUMN) as usize + 1];
+        let last = reach.len();
+        // A cast from below zero is zero.
+        let columns = |lo: f32, hi: f32| (lo / COLUMN) as usize..((hi / COLUMN + 1.0) as usize).min(last);
+        for t in self.texts.iter().filter(|t| t.back) {
+            // Its bytes, not its letters: those of other scripts are wider, and take more of them.
+            let w = t.text.len() as f32 * t.size * share;
+            let x = t.x - 0.5 * f32::from(t.align as u8) * w;
+            // Its size up and down, whichever of its top, middle and foot is at `y`.
+            for c in columns(x - 8.0, x + w + 8.0) {
+                reach[c] = (reach[c].0.min(t.y - t.size), reach[c].1.max(t.y + t.size));
+            }
+        }
+        for b in all.iter().skip(self.ground).filter(|b| !b.back) {
+            let step = if b.line.is_some() { 1 } else { 3 };
+            let mut next = usize::MAX;
+            for i in (b.first as usize..(b.first + b.count) as usize).step_by(step) {
+                // A triangle, or a line up to this point from the one before.
+                let (corners, wide) = match b.line {
+                    Some((width, _)) => (self.points[i - 1..=i].as_flattened(), width),
+                    None => (&self.positions[i * 2..i * 2 + 6], 0.0),
+                };
+                let (mut lo, mut hi, mut top, mut foot) = (GAP, -GAP, GAP, -GAP);
+                for q in corners.chunks_exact(2) {
+                    (lo, hi, top, foot) = (lo.min(q[0]), hi.max(q[0]), top.min(q[1]), foot.max(q[1]));
+                }
+                // Past a line's start and at a break in it there is no point (`GAP`).
+                if foot == GAP || !columns(lo - wide, hi + wide).any(|c| foot + wide > reach[c].0 && top - wide < reach[c].1) {
+                    continue;
+                }
+                if i != next {
+                    self.open(b.clip);
+                }
+                next = i + step;
+                if let Some((width, color)) = b.line {
+                    // Its corners go after all the others, in no batch that is drawn.
+                    let [a, c] = [self.points[i - 1], self.points[i]];
+                    self.line(a[0], a[1], c[0], c[1], width, color);
+                } else if let Some(run) = self.batches.last_mut() {
+                    // A run of the triangles there are: from its first, not from the last corner stored.
+                    if run.count == 0 {
+                        run.first = i as u32;
+                    }
+                    run.count += 3;
+                }
+            }
+        }
     }
 
     pub fn icon(&mut self, x: f32, y: f32, size: f32, alpha: u8, mark: u8, clip: Option<Rect>) {
@@ -410,6 +811,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn swapping_sides_puts_the_scale_left_and_keeps_full_width_runs() {
+        let mut f = Frame::default();
+        f.begin(100.0, 50.0, 1.0, Color::rgba(0xff));
+        f.rect(0.0, 0.0, 100.0, 1.0, Color::rgba(0xffffffff));
+        f.clip(Some(Rect { x: 0.0, y: 0.0, w: 80.0, h: 50.0 }));
+        f.rect(70.0, 10.0, 20.0, 5.0, Color::rgba(0xffffffff));
+        f.clip(None);
+        f.rect(82.0, 20.0, 16.0, 5.0, Color::rgba(0xffffffff));
+        f.swap_sides(80.0);
+        let xs = |v: usize| f.positions[v * 2];
+        assert_eq!((xs(0), xs(1)), (0.0, 100.0), "the full-width line stays");
+        assert_eq!(xs(6), 90.0, "the plot's run moves by the scale's width");
+        assert_eq!(f.batches[1].clip.map(|r| r.x), Some(20.0));
+        assert_eq!(xs(12), 2.0, "the scale's label to the left edge");
+    }
+
+    #[test]
+    fn strokes_side_by_side_that_touch_are_not_joined() {
+        let white = Color::hex(0xffffff);
+        let lines = |points: &[(f32, f32)]| {
+            let mut f = Frame::default();
+            f.begin(100.0, 100.0, 1.0, Color::hex(0));
+            let before = f.positions.len();
+            f.polyline(points, 1.0, white);
+            f.positions.len() - before
+        };
+        let one = lines(&[(10.0, 10.0), (10.0, 40.0)]);
+        assert_eq!(lines(&[(10.0, 10.0), (10.0, 40.0), (11.0, 30.0), (11.0, 60.0)]), 2 * one, "the second passes the first's end");
+        assert_eq!(lines(&[(10.0, 10.0), (10.0, 40.0), (11.0, 50.0), (11.0, 60.0)]), 3 * one, "a gap between them is joined");
+        assert_eq!(lines(&[(10.0, 10.0), (10.0, 40.0), (14.0, 30.0), (14.0, 60.0)]), 3 * one, "and so are two apart");
+    }
+
+    #[test]
     fn a_smooth_slanted_line_fades_out_at_its_edges() {
         let mut f = Frame::default();
         f.begin(100.0, 100.0, 1.0, Color::hex(0));
@@ -421,11 +855,30 @@ mod tests {
         f.smooth = true;
         f.smooth_line(10.0, 10.0, 90.0, 60.0, 2.0, white);
         assert_eq!(f.vertex_count(), 18, "a core and a fade each side");
-        let clear = f.colors.chunks(4).filter(|c| c[3] == 0).count();
+        let clear = f.colors.iter().filter(|c| c[3] == 0).count();
         assert_eq!(clear, 6, "the fades' outer edges are transparent");
         f.begin(100.0, 100.0, 1.0, Color::hex(0));
         f.smooth_line(10.0, 50.0, 90.0, 50.0, 2.0, white);
         assert_eq!(f.vertex_count(), 6, "a level line is crisp already");
+    }
+
+    #[test]
+    fn the_shade_under_a_line_is_cut_at_its_level_and_broken_where_the_line_is() {
+        let mut f = Frame { smooth: true, ..Frame::default() };
+        f.begin(100.0, 100.0, 1.0, Color::hex(0));
+        let red = Color::hex(0xff0000);
+        f.area(&[(0.0, 10.0), (10.0, 30.0), (10.0, 20.0), (20.0, 20.0)], 50.0, 100.0, red);
+        assert_eq!(f.vertex_count(), 12, "a stretch up or down has no ground of its own");
+        assert_eq!(f.batches.last().unwrap().count, 12);
+        // Strongest furthest from the level.
+        assert!(f.colors[0][3] > f.colors[2][3] && f.colors[2][3] > f.colors[1][3]);
+        f.begin(100.0, 100.0, 1.0, Color::hex(0));
+        f.area(&[(0.0, 40.0), (10.0, 60.0)], 50.0, 100.0, red);
+        assert_eq!(f.vertex_count(), 12, "two, one a side");
+        assert!(f.positions.chunks_exact(2).any(|p| p == [5.0, 50.0]));
+        f.begin(100.0, 100.0, 1.0, Color::hex(0));
+        f.area(&[(0.0, 40.0), (-9.0, GAP), (10.0, 60.0)], 50.0, 100.0, red);
+        assert_eq!(f.vertex_count(), 0, "none across a break");
     }
 
     #[test]
@@ -472,7 +925,7 @@ mod tests {
         f.rect(0.0, 0.0, 10.0, 10.0, Color::TRANSPARENT);
         assert_eq!(f.batches.len(), 2);
         assert_eq!((f.batches[0].count, f.batches[1].first, f.batches[1].count), (6, 6, 6));
-        assert_eq!(f.colors.len(), f.positions.len() * 2);
+        assert_eq!(f.colors.len() * 2, f.positions.len());
     }
 
     #[test]

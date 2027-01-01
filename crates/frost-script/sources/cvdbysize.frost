@@ -1,0 +1,54 @@
+// CVD by Trade Size
+// Who is buying: the many with a little, or the few with a lot. The cumulative
+// volume delta of small market orders, of large ones, and of those between, a
+// line each, on the exchanges you tick; or each bar's delta. Relative counts each
+// in its own average bar's volume so far, so that they can be read together: in
+// dollars the small lie flat beside the large. An order that took several resting
+// ones is one order, judged by the whole of it. Counted by the
+// tradoor server every minute for BTC, ETH, SOL and XAU, two orders of one
+// millisecond as one: Binance a month back and on, Bybit and Bitget from the day
+// it began. As a script: delta("trades-100k-max") is every exchange's orders from
+// $100K up, in coins, delta("trades-usd-0-10k+binance-perp:ETH") those under $10K
+// on one, in dollars; volume(…) is all they traded. A size is 0, 1k, 10k, 25k,
+// 50k, 100k, 250k, 500k, 1m, 5m or max.
+pane own
+input show = "Small and large" from "Small and large", "Small", "Large", "Between", "All three" "Orders"
+input under = "10K" from "1K", "10K", "25K", "50K", "100K" "Small: under, USD"
+input over = "100K" from "10K", "25K", "50K", "100K", "250K", "500K", "1M", "5M" "Large: from, USD"
+input view = "CVD" from "CVD", "Delta" "View"
+input unit = "Relative" from "Relative", "USD", "Coin" "Counted in"
+input reset = "None" from "None", "Session", "Week", "Month" "Reset"
+input kind = "Perp" from "Perp", "Spot", "Both" "Markets"
+input coin = "Chart" from "Chart", "BTC", "ETH", "SOL", "XAU" "Coin"
+input binance = true "Binance"
+input bybit = false "Bybit"
+input bitget = false "Bitget"
+
+title("CVD by Trade Size · " + kind + (coin == "Chart" ? "" : " · " + coin) + " · " + unit + (view == "Delta" ? " · Delta" : ""))
+
+period = reset == "Session" ? day : reset == "Week" ? week : reset == "Month" ? month : 0
+restart = changed(period)
+perp = kind != "Spot"
+spot = kind != "Perp"
+venues = (binance and perp ? "+binance-perp" : "") + (binance and spot ? "+binance-spot" : "") + (bybit and perp ? "+bybit-perp" : "") + (bybit and spot ? "+bybit-spot" : "") + (bitget and perp ? "+bitget-perp" : "") + (bitget and spot ? "+bitget-spot" : "")
+head = unit == "Coin" ? "trades-" : "trades-usd-"
+tail = venues + (coin == "Chart" ? "" : ":" + coin)
+
+// The delta of one part of them: nothing is asked for a line not shown, nor with no exchange ticked.
+fn part(on, sizes) {
+  market = on and venues != "" ? head + sizes + tail : ""
+  traded = volume(market)
+  average = cum(traded) / cum(isna(traded) ? na : 1)
+  return unit == "Relative" ? (average > 0 ? delta(market) / average : na) : delta(market)
+}
+small = part(show == "Small and large" or show == "Small" or show == "All three", "0-" + under)
+large = part(show == "Small and large" or show == "Large" or show == "All three", over + "-max")
+between = part(show == "Between" or show == "All three", under + "-" + over)
+
+hline(0, "Zero", gray)
+histogram(view == "Delta" ? large : na, "Large orders", #f5a623)
+histogram(view == "Delta" ? between : na, "Orders between", #8e8e93)
+histogram(view == "Delta" ? small : na, "Small orders", #4a90e2)
+plot(view == "CVD" ? cum(large, restart) : na, "Large", #f5a623, 2)
+plot(view == "CVD" ? cum(between, restart) : na, "Between", #8e8e93)
+plot(view == "CVD" ? cum(small, restart) : na, "Small", #4a90e2)

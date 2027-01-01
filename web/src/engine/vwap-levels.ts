@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The bars VWAP levels read, besides the chart's own: hourly ones back to the
  * start of last month, for the day, week and month, and daily ones back to the

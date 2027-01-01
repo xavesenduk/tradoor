@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "bins/*"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.19.0"
 edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-only"
@@ -12,8 +12,11 @@ license = "AGPL-3.0-only"
 tradoor-core = { path = "crates/core" }
 tradoor-codec = { path = "crates/codec" }
 tradoor-venues = { path = "crates/venues" }
+tradoor-limits = { path = "crates/limits" }
 tradoor-render = { path = "crates/render" }
 tradoor-frost-script = { path = "crates/frost-script" }
+tradoor-frost-script-wasm = { path = "crates/frost-script-wasm" }
+tradoor-spaghetti-wasm = { path = "crates/spaghetti-wasm" }
 
 [profile.release]
 lto = true
@@ -25,3 +28,23 @@ codegen-units = 1
 inherits = "release"
 opt-level = "z"
 panic = "abort"
+
+# The footprint fold runs over days of minutes at once: speed before size, for it alone.
+[profile.wasm.package.tradoor-footprint-wasm]
+opt-level = 3
+
+# The heatmap colours a column of cells as it comes and a whole picture now and then: speed too.
+[profile.wasm.package.tradoor-heatmap-wasm]
+opt-level = 3
+
+# A tick chart opens on a day of trades read one by one, millions of them: speed too.
+[profile.wasm.package.tradoor-tape-wasm]
+opt-level = 3
+
+# The Order Book panel's books are read and drawn many times a second: speed too.
+[profile.wasm.package.tradoor-book-wasm]
+opt-level = 2
+
+# The Spaghetti Chart goes through every line's bars on screen each frame: speed too.
+[profile.wasm.package.tradoor-spaghetti-wasm]
+opt-level = 3

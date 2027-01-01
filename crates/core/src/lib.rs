@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! tradoor-core — the maths behind the chart.
 //!
 //! Ported from rsalianto's `lib/trading/core`. The same crate runs on the server
@@ -10,10 +13,12 @@
 pub mod candle;
 pub mod chart;
 pub mod format;
+pub mod line;
 pub mod num;
 pub mod sort;
 pub mod indicators;
 pub mod live;
+pub mod rules;
 pub mod studies;
 pub mod time;
 pub mod timeframe;

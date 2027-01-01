@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The workspace's layout menu, opened from its name in the top bar: templates
- * of one chart to twenty, as TradingView has them, and what every chart keeps
+ * of one chart to twenty, and what every chart keeps
  * in step. The side panels keep their place at the right; see
  * workspace/templates.
  */
@@ -8,7 +11,7 @@ import { For } from 'solid-js';
 import type { SyncState } from '../workspace/model';
 import { doc, setSync, update } from '../workspace/store';
 import { applyTemplate, cellRects, surplus, TEMPLATES, type Template } from '../workspace/templates';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
 
 /** The template's cells, drawn small. */
 function TemplateIcon(props: { template: Template }) {
@@ -21,18 +24,19 @@ function TemplateIcon(props: { template: Template }) {
   );
 }
 
-const SYNCS: { key: keyof SyncState; label: string; tip: string }[] = [
+export const SYNCS: { key: keyof SyncState; label: string; tip: string }[] = [
   { key: 'symbol', label: 'Symbol', tip: 'Every chart on one ticker: change it on one and they all change' },
   { key: 'interval', label: 'Interval', tip: 'Every chart on one timeframe' },
   { key: 'crosshair', label: 'Crosshair', tip: 'Point at one chart and every chart shows that moment' },
   { key: 'time', label: 'Time', tip: 'Scroll one chart and every chart scrolls to the same moment, each at its own zoom' },
+  { key: 'zoom', label: 'Zoom', tip: 'Zoom one chart and every chart shows as much time, whatever its timeframe' },
 ];
 
 export function LayoutPicker(props: { onClose(): void }) {
   const counts = [...new Set(TEMPLATES.map((t) => t.count))];
   const pick = (t: Template) => {
     const n = surplus(doc, t);
-    if (n > 0 && !confirm(`This layout has room for ${t.count} chart${t.count > 1 ? 's' : ''}: the last ${n} will be closed. Their drawings stay with their tickers.`)) return;
+    if (n > 0 && !confirm(tlf(t.count > 1 ? 'This layout has room for {0} charts: the last {1} will be closed. Their drawings stay with their tickers.' : 'This layout has room for {0} chart: the last {1} will be closed. Their drawings stay with their tickers.', t.count, n))) return;
     update((d) => void applyTemplate(d, t));
     props.onClose();
   };
@@ -45,7 +49,7 @@ export function LayoutPicker(props: { onClose(): void }) {
             <span class="lm-count num">{count}</span>
             <For each={TEMPLATES.filter((t) => t.count === count)}>
               {(t) => (
-                <button class="lm-tpl" data-tip={tl(t.label)} aria-label={`${t.label}: ${t.count} chart${t.count > 1 ? 's' : ''}`} onClick={() => pick(t)}>
+                <button class="lm-tpl" data-tip={tl(t.label)} aria-label={tlf('{0}: {1} chart{2}', t.label, t.count, t.count > 1 ? 's' : '')} onClick={() => pick(t)}>
                   <TemplateIcon template={t} />
                 </button>
               )}

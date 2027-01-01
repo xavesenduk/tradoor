@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Net taker flow: what the buyers took less what the sellers took, on every
  * market the server follows one coin on, with the minutes that ran hard enough
@@ -12,8 +15,11 @@
  * The list is the panel; what counts as hard — a size per market, and whether
  * Telegram hears about it — sits under the gear, since it is set once and read
  * every minute after.
+ *
+ * The server reads a reader's own coins on every exchange it reads BTC on.
  */
-import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { pointerDrag } from '../lib/drag';
 import { api, errorText, type FlowCoin, type FlowEvent, type FlowMarket, type FlowSpan, type FlowState } from '../lib/api';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { useDismiss } from '../lib/dismiss';
@@ -24,9 +30,10 @@ import { setOverlay } from '../app/ui';
 import { readUsd, shortUsd } from '../lib/flow';
 import { formatClock, formatDateTime } from '../lib/timezone';
 import { toast } from '../lib/toasts';
-import type { FlowPanelState } from '../workspace/model';
+import type { FlowPanelState, FlowSortKey } from '../workspace/model';
 import { patchPanel } from '../workspace/store';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
+import { everyVisible } from '../lib/visible-poll';
 
 /** How often the flow is asked for again: the server weighs it this often too. */
 const POLL_MS = 5_000;
@@ -94,8 +101,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
     }
   };
   createEffect(on(coin, () => void load()));
-  const timer = setInterval(() => void load(), POLL_MS);
-  onCleanup(() => clearInterval(timer));
+  onCleanup(everyVisible(() => void load(), POLL_MS));
 
   /** The coin shown: the one chosen, or BTC once that one has lapsed. */
   const shown = () => state()?.coin ?? coin();
@@ -118,7 +124,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
       return;
     }
     if (mine() >= room()) {
-      toast({ tone: 'warn', title: `You follow ${room()} coins already`, body: 'Stop one with its × to add another.' });
+      toast({ tone: 'warn', title: tlf('You follow {0} coins already', room()), body: 'Stop one with its × to add another.' });
       return;
     }
     setAdding(true);
@@ -155,9 +161,6 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
       setDrag({ coin, to: landing(ev.clientX) });
     };
     const up = () => {
-      removeEventListener('pointermove', move);
-      removeEventListener('pointerup', up);
-      removeEventListener('pointercancel', up);
       const d = drag();
       setDrag(null);
       document.documentElement.style.cursor = '';
@@ -169,9 +172,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
       list.splice(d.to > from ? d.to - 1 : d.to, 0, d.coin);
       patchPanel(props.panel.id, { order: list });
     };
-    addEventListener('pointermove', move);
-    addEventListener('pointerup', up);
-    addEventListener('pointercancel', up);
+    pointerDrag(move, up);
   };
 
   /** Record a coin for the span asked for, counted from now if it already is. */
@@ -183,28 +184,59 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
       const followed = await api.flowFollow(name, span);
       setAdding(false);
       const told = SPANS.find((s) => s.span === span)!.told;
-      toast({ tone: 'info', title: `Following ${followed.coin}'s flow ${told}`, body: `On ${followed.markets.length} market${followed.markets.length === 1 ? '' : 's'}` });
+      toast({ tone: 'info', title: tlf('Following {0}\'s flow {1}', followed.coin, told), body: tlf('On {0} market{1}', followed.markets.length, followed.markets.length === 1 ? '' : 's') });
       if (followed.coin === coin()) await load();
       else choose(followed.coin);
     } catch (e) {
-      toast({ tone: 'warn', title: `${name} not followed`, body: errorText(e) });
+      toast({ tone: 'warn', title: tlf('{0} not followed', name), body: errorText(e) });
     } finally {
       setBusy(false);
     }
   };
 
   const stop = async (name: string) => {
-    if (!confirm(`Stop following ${name}'s flow? What is recorded so far is kept for two days.`)) return;
+    if (!confirm(tlf("Stop following {0}'s flow? What is recorded so far is kept for two days.", name))) return;
     try {
       await api.flowUnfollow(name);
       if (coin() === name) choose('BTC');
       else await load();
     } catch (e) {
-      toast({ tone: 'warn', title: `${name} still followed`, body: errorText(e) });
+      toast({ tone: 'warn', title: tlf('{0} still followed', name), body: errorText(e) });
     }
   };
 
   const markets = (): FlowMarket[] => state()?.markets ?? [];
+  /** The table's rows, in the column's order where one is chosen. */
+  const rows = createMemo((): FlowMarket[] => {
+    const all = [...markets()];
+    const sort = props.panel.sort;
+    if (!sort) return all;
+    const { by, dir } = sort;
+    // Exchanges A to Z first; a figure, the most bought first.
+    return by === 'market'
+      ? all.sort((a, b) => dir * venueLabel(a.market).localeCompare(venueLabel(b.market)))
+      : all.sort((a, b) => dir * (b[by] - a[by]));
+  });
+
+  const byMarket = createMemo(() => new Map(rows().map((m) => [m.market, m])));
+  /** Most bought first, then most sold first, then the server's order again. */
+  const sortBy = (by: FlowSortKey) => {
+    const now = props.panel.sort;
+    patchPanel(props.panel.id, { sort: now?.by !== by ? { by, dir: 1 } : now.dir === 1 ? { by, dir: -1 } : undefined });
+  };
+  const Head = (p: { by: FlowSortKey; label: string; right?: boolean }) => (
+    <button
+      class="fl-sort"
+      classList={{ r: p.right, on: props.panel.sort?.by === p.by }}
+      data-tip={p.by === 'market' ? 'Sort by exchange' : 'Sort: most bought first, then most sold, then as the server lists them'}
+      onClick={() => sortBy(p.by)}
+    >
+      {p.label}
+      <Show when={props.panel.sort?.by === p.by}>
+        <span class="arrow">{props.panel.sort!.dir === 1 ? (p.by === 'market' ? '↓' : '▼') : p.by === 'market' ? '↑' : '▲'}</span>
+      </Show>
+    </button>
+  );
   const events = (): FlowEvent[] => state()?.events ?? [];
   /** The markets being weighed for this reader: the rest are only watched. */
   const told = () => markets().filter((m) => m.notify).length;
@@ -250,7 +282,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
                     c.recorded === false
                       ? 'Not recorded yet: the server records as many coins as it can, and this one starts once there is room'
                       : c.until !== null
-                        ? `Followed until ${lapses(c.until, now())} · drag to reorder`
+                        ? tlf('Followed until {0} · drag to reorder', lapses(c.until, now()))
                         : fixed(c)
                           ? 'Always recorded · drag to reorder'
                           : 'Followed until you stop it · drag to reorder'
@@ -265,7 +297,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
                   </Show>
                 </button>
                 <Show when={!fixed(c)}>
-                  <button class="x" aria-label={`Stop following ${c.coin}`} data-tip={`Stop following ${c.coin}`} onClick={() => void stop(c.coin)}>
+                  <button class="x" aria-label={tlf('Stop following {0}', c.coin)} data-tip={tlf('Stop following {0}', c.coin)} onClick={() => void stop(c.coin)}>
                     <Icon name="close" size={9} stroke={2.4} />
                   </button>
                 </Show>
@@ -279,7 +311,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
             fallback={
               <button
                 class="iconbtn"
-                data-tip={state()?.signedIn ? `Follow another coin's flow · ${mine()} of ${room()}` : 'Follow another coin: sign in with Telegram first'}
+                data-tip={state()?.signedIn ? tlf('Follow another coin\'s flow · {0} of {1}', mine(), room()) : 'Follow another coin: sign in with Telegram first'}
                 onClick={add}
               >
                 <Icon name="plus" size={13} />
@@ -311,7 +343,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
               />
               <For each={SPANS}>
                 {(s, i) => (
-                  <button class="tb" classList={{ on: i() === 0 }} type="submit" value={s.span} disabled={busy()} data-tip={`Follow it ${s.told}`}>
+                  <button class="tb" classList={{ on: i() === 0 }} type="submit" value={s.span} disabled={busy()} data-tip={tlf('Follow it {0}', s.told)}>
                     {tl(s.label)}
                   </button>
                 )}
@@ -335,7 +367,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
         {(c) => (
           <div class="fl-note">
             <span class="grow">
-              {c().until === null ? `You follow ${c().coin} until you stop it` : `You follow ${c().coin} for ${left(c().until!, now())} more`}
+              {c().until === null ? tlf('You follow {0} until you stop it', c().coin) : tlf('You follow {0} for {1} more', c().coin, left(c().until!, now()))}
             </span>
             <span class="dim">{tl('Keep')}</span>
             <For each={SPANS}>
@@ -343,7 +375,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
                 <button
                   class="tb"
                   classList={{ on: s.span === 'always' && c().until === null }}
-                  data-tip={s.span === 'always' ? 'Follow it until you stop it' : `Follow it ${s.told} from now`}
+                  data-tip={s.span === 'always' ? 'Follow it until you stop it' : tlf('Follow it {0} from now', s.told)}
                   disabled={busy()}
                   onClick={() => void follow(c().coin, s.span)}
                 >
@@ -361,7 +393,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
       <Show when={settings()}>
         <div class="menu fl-menu" onPointerDown={(e) => e.stopPropagation()}>
           <div class="cap">{tl('Tell me when a minute’s flow passes')}</div>
-          <For each={markets()} fallback={<div class="empty">{error() ?? 'This server follows no market’s flow.'}</div>}>
+          <For each={markets()} fallback={<div class="empty">{error() ?? tl('This server follows no market’s flow.')}</div>}>
             {(m) => (
               <div class="row">
                 <Venue market={m.market} />
@@ -395,7 +427,7 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
                   data-tip={m.notify ? 'Telling you when it crosses — click to stop' : 'Tell me when it crosses, here and on Telegram'}
                   onClick={() => void save(m, { notify: !m.notify })}
                 >
-                  {m.notify ? 'Notify' : 'Quiet'}
+                  {m.notify ? tl('Notify') : tl('Quiet')}
                 </button>
               </div>
             )}
@@ -406,35 +438,39 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
 
       <div class="flow-table">
         <div class="flow-head">
-          <span>{shown()} {tl('· net taker flow')}</span>
-          <span class="r">{tl('1m')}</span>
-          <span class="r">{tl('1h')}</span>
-          <span class="r">{tl('4h')}</span>
-          <span class="r">{tl('12h')}</span>
-          <span class="r">{tl('24h')}</span>
+          <Head by="market" label={`${shown()} ${tl('· net taker flow')}`} />
+          <Head by="minute" label={tl('1m')} right />
+          <Head by="h1" label={tl('1h')} right />
+          <Head by="h4" label={tl('4h')} right />
+          <Head by="h12" label={tl('12h')} right />
+          <Head by="day" label={tl('24h')} right />
         </div>
-        <For each={markets()} fallback={<div class="empty">{error() ?? 'This server follows no market’s flow.'}</div>}>
-          {(m) => (
-            <div class="flow-line">
-              <Venue market={m.market} />
-              <span class={`num r ${tone(m.minute)}`}>{money(m.minute)}</span>
-              <span class={`num r ${tone(m.h1)}`}>{money(m.h1)}</span>
-              <span class={`num r ${tone(m.h4)}`}>{money(m.h4)}</span>
-              <span class={`num r ${tone(m.h12)}`}>{money(m.h12)}</span>
-              <span class={`num r ${tone(m.day)}`}>{money(m.day)}</span>
-            </div>
-          )}
+        {/* Keyed by market: each poll changes figures, and the rows stay while only their text does. */}
+        <For each={rows().map((m) => m.market)} fallback={<div class="empty">{error() ?? tl('This server follows no market’s flow.')}</div>}>
+          {(market) => {
+            const m = () => byMarket().get(market) ?? rows()[0]!;
+            return (
+              <div class="flow-line">
+                <Venue market={market} />
+                <span class={`num r ${tone(m().minute)}`}>{money(m().minute)}</span>
+                <span class={`num r ${tone(m().h1)}`}>{money(m().h1)}</span>
+                <span class={`num r ${tone(m().h4)}`}>{money(m().h4)}</span>
+                <span class={`num r ${tone(m().h12)}`}>{money(m().h12)}</span>
+                <span class={`num r ${tone(m().day)}`}>{money(m().day)}</span>
+              </div>
+            );
+          }}
         </For>
       </div>
 
       <div class="flow-sub">
         <span>{tl('Crossings')}</span>
-        <span class="dim">{told() ? `${told()} market${told() > 1 ? 's' : ''} watched · 48h` : 'none set'}</span>
+        <span class="dim">{told() ? tlf('{0} market{1} watched · 48h', told(), told() > 1 ? 's' : '') : tl('none set')}</span>
       </div>
       <div class="scroll">
         <For
           each={events()}
-          fallback={<div class="empty">{error() ?? (told() ? 'Nothing has crossed yet.' : 'No size is set yet. Open the gear to say what counts as a big minute.')}</div>}
+          fallback={<div class="empty">{error() ?? (told() ? tl('Nothing has crossed yet.') : tl('No size is set yet. Open the gear to say what counts as a big minute.'))}</div>}
         >
           {(e) => (
             <div class="flow-event">

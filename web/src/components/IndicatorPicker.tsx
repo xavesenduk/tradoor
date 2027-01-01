@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The indicators, in three tabs: tradoor's built-ins (starred ones first, then by
  * what they are for), the Community's public Frost Scripts under their authors'
@@ -12,16 +15,19 @@ import { setOverlay, setStudyEditing } from '../app/ui';
 import { studyCatalog } from '../engine/client';
 import { api, errorText } from '../lib/api';
 import { favourites, loadFavourites, toggleFavourite } from '../lib/favourites';
-import { community, communityError, formulas, isFormulaKind, kindOf, loadCommunity, setEditing } from '../lib/formulas';
+import { community, communityError, formulaDefinition, formulas, isFormulaKind, isOurs, kindOf, loadCommunity, setEditing } from '../lib/formulas';
 import { Icon } from '../lib/icons';
 import { session } from '../lib/owner';
 import { readPref, writePref } from '../lib/prefs';
-import { anotherId, CATEGORIES, defaultId, entries, instanceLabel, searchEntries, type Entry } from '../lib/study-schema';
-import { splitList, withLayer } from '../lib/study-style';
+import { anotherId, CATEGORIES, entries, instanceLabel, savedDefault, searchEntries, startingStyles, startingValues, studyId, type Entry } from '../lib/study-schema';
+import { BUILT_IN, builtIn } from '../lib/formula-sources';
+import { splitList, withLayer, type StudyStyles } from '../lib/study-style';
 import { toast } from '../lib/toasts';
 import type { ChartPanelState } from '../workspace/model';
-import { patchPanel } from '../workspace/store';
-import { tl } from '../lib/i18n';
+import { doc, patchPanel } from '../workspace/store';
+import { tl, tlf } from '../lib/i18n';
+import { Tabs } from './controls';
+import { Dialog } from './Dialog';
 
 /** What the engine keeps of a chart's list (`parse_studies`). */
 const MOST_STUDIES = 12;
@@ -60,17 +66,19 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
   const hidden = () => splitList(props.panel.hidden);
   const removed = () => splitList(props.panel.removed);
   const on = (kind: string) => active().filter((id) => id.split(':')[0] === kind);
-  const builtins = createMemo(() => (defs.state === 'ready' ? entries(defs()!) : []).filter((e) => !(props.panel.tpo && e.layer?.candles)));
+  /** tradoor's own scripts, listed and starred as the indicators they sit beside: no author's mark, nothing to copy. */
+  const ours = Object.entries(BUILT_IN).map(([id, b]): Listed => ({ id: `fx-${id}`, name: b.name, short: b.name, category: 'Flow and positioning', keywords: b.keywords, about: b.about, where: b.where, def: { kind: `fx-${id}`, short: b.name, group: 'formula', params: [] } }));
+  const builtins = createMemo(() => [...(defs.state === 'ready' ? entries(defs()!) : []).filter((e) => !(props.panel.tpo && e.layer?.candles)), ...(defs.state === 'ready' ? ours : [])]);
   /** The reader's own scripts: added as any indicator is, with the settings they write. */
   const mine = createMemo(() =>
     formulas().map((f): Listed => {
       const kind = kindOf(f);
       // One the moderator removed is listed, to open and delete, and not added.
       const about = f.removed
-        ? `Removed by the moderator${f.why ? `: ${f.why}` : ''}.`
+        ? `${tl('Removed by the moderator')}${f.why ? `: ${f.why}` : ''}.`
         : f.about
           ? `${f.public ? 'Public' : 'Private'}: ${f.about.replace(/\s+/g, ' ')}`
-          : `Your Frost Script, ${f.public ? 'public: in the Community under your username' : 'private: yours alone'}. Edit opens it.`;
+          : tl(f.public ? 'Your Frost Script, public: in the Community under your username. Edit opens it.' : 'Your Frost Script, private: yours alone. Edit opens it.');
       return {
         id: kind,
         name: f.name,
@@ -100,7 +108,8 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
   /** Someone's public script, as a copy of one's own in the editor: to read, or to change. */
   const copy = async (e: Listed) => {
     try {
-      const s = await api.communityScript(e.id.slice(3));
+      const id = e.id.slice(3);
+      const s = id.includes('.') ? builtIn(id) : await api.communityScript(id);
       props.onClose();
       setEditing({ seed: { name: `My ${s.name}`.slice(0, 40), source: s.source }, panelId: props.panel.id });
     } catch (err) {
@@ -147,13 +156,24 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
     props.onClose();
     setStudyEditing({ panelId: props.panel.id, id });
   };
-  const add = (id: string): boolean => {
+  const add = (id: string, studyStyles?: StudyStyles): boolean => {
     if (active().length >= MOST_STUDIES) {
-      toast({ tone: 'warn', title: `A chart holds ${MOST_STUDIES} indicators`, body: 'Remove one from the chart’s legend first.' });
+      toast({ tone: 'warn', title: tlf('A chart holds {0} indicators', MOST_STUDIES), body: 'Remove one from the chart’s legend first.' });
       return false;
     }
-    patchPanel(props.panel.id, { studies: [...active(), id].join(',') });
+    patchPanel(props.panel.id, { studies: [...active(), id].join(','), ...(studyStyles && { studyStyles }) });
     return true;
+  };
+  /** One more on the chart, with what was saved as its default or its usual inputs; `another` beside one there already. */
+  const addFresh = async (e: Entry, another: boolean): Promise<string | null> => {
+    const saved = e.def && savedDefault(doc.studyDefaults, e.def.kind);
+    // A script's inputs are its own to read: the picker's row names none.
+    // Another beside it reads them too, to set one otherwise.
+    const def = (saved || another) && isFormulaKind(e.def!.kind) ? ((await formulaDefinition(e.def!.kind)) ?? e.def) : e.def;
+    if (!def) return null;
+    const start = startingValues(def, saved ?? null);
+    const id = another ? anotherId(def, active(), start) : studyId(def, start);
+    return id && add(id, saved ? startingStyles(props.panel.studyStyles, def.kind, id, saved) : undefined) ? id : null;
   };
   const toggleLayer = (id: string) => patchPanel(props.panel.id, { hidden: hidden().includes(id) ? hidden().filter((h) => h !== id).join(',') : [...hidden(), id].join(',') });
 
@@ -165,13 +185,10 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
       else if (hidden().includes(e.id)) toggleLayer(e.id);
       else settings(e.id);
     } else if (on(e.id).length > 0) settings(on(e.id).at(-1)!);
-    else if (e.def) add(defaultId(e.def));
+    else if (e.def) void addFresh(e, false);
     input.select();
   };
-  const another = (e: Entry) => {
-    const id = e.def && anotherId(e.def, active());
-    if (id && add(id)) settings(id);
-  };
+  const another = (e: Entry) => void addFresh(e, true).then((id) => id && settings(id));
   const move = (by: number) => {
     setCur(Math.max(0, Math.min(flat().length - 1, cur() + by)));
     queueMicrotask(() => list.querySelector('.ind.cur')?.scrollIntoView({ block: 'nearest' }));
@@ -185,10 +202,10 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
       <div class="ind" classList={{ cur: cur() === p.index, on: shown() }} role="option" aria-selected={cur() === p.index} onPointerMove={() => setCur(p.index)} onPointerDown={() => setCur(p.index)} onClick={() => pick(e)}>
         <button
           class="star"
-          classList={{ on: starred(), none: isFormulaKind(e.id) }}
-          disabled={isFormulaKind(e.id)}
+          classList={{ on: starred(), none: isFormulaKind(e.id) && !isOurs(e.id) }}
+          disabled={isFormulaKind(e.id) && !isOurs(e.id)}
           aria-pressed={starred()}
-          aria-label={starred() ? `Take ${e.name} out of your favourites` : `Add ${e.name} to your favourites`}
+          aria-label={starred() ? tlf('Take {0} out of your favourites', e.name) : tlf('Add {0} to your favourites', e.name)}
           data-tip={starred() ? 'In your favourites' : 'Add to your favourites'}
           onClick={(ev) => {
             ev.stopPropagation();
@@ -237,13 +254,13 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
         <span class="spacer" />
         {/* A script the moderator removed says so, on the chart or not. */}
         <Show when={!shown() || e.where === 'removed'}>
-          <span class="where">{e.layer && !removed().includes(e.id) ? 'hidden' : e.where}</span>
+          <span class="where">{e.layer && !removed().includes(e.id) ? tl('hidden') : tl(e.where)}</span>
         </Show>
         <Show
           when={e.layer}
           fallback={
             <For each={on(e.id)}>
-              {(id) => (
+              {(id, i) => (
                 <button
                   class="inst"
                   data-tip="On this chart: open its settings"
@@ -252,7 +269,9 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
                     settings(id);
                   }}
                 >
+                  {/* Two alike in name are told apart by their place. */}
                   {instanceLabel(id)}
+                  {instanceLabel(id) === 'On chart' && on(e.id).length > 1 ? ` ${i() + 1}` : ''}
                   <Icon name="settings" size={11} />
                 </button>
               )}
@@ -273,10 +292,11 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
             </button>
           </Show>
         </Show>
-        <Show when={e.layer ? removed().includes(e.id) : on(e.id).length === 0 || (e.def && anotherId(e.def, active()))}>
+        {/* A script's settings are read when it is added: another is offered, and set otherwise then. */}
+        <Show when={e.layer ? removed().includes(e.id) : on(e.id).length === 0 || isFormulaKind(e.id) || (e.def && anotherId(e.def, active()))}>
           <button
             class="iadd"
-            aria-label={on(e.id).length > 0 ? `Add another ${e.short}` : `Add ${e.short}`}
+            aria-label={on(e.id).length > 0 ? tlf('Add another {0}', e.short) : `Add ${e.short}`}
             data-tip={on(e.id).length > 0 ? 'Add another, with other settings' : 'Add to the chart'}
             onClick={(ev) => {
               ev.stopPropagation();
@@ -308,7 +328,7 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
               }
             >
               <Show when={!communityError()} fallback={<p class="warn">{tl('▲ The Community did not load:')} {communityError()}</p>}>
-                <p>{community() ? 'No public scripts yet. Make one of yours public in the editor, and it is listed here under your username.' : 'Loading the Community…'}</p>
+                <p>{community() ? tl('No public scripts yet. Make one of yours public in the editor, and it is listed here under your username.') : tl('Loading the Community…')}</p>
                 {/* The showcase is never empty: tradoor's own scripts are there, drawn live. */}
                 <a class="ind-hint" href="/community.html" target="_blank" rel="noopener">
                   {tl('The showcase, with tradoor\'s own scripts ↗')}
@@ -347,92 +367,92 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
   );
 
   return (
-    <div class="backdrop" onPointerDown={() => props.onClose()}>
-      <div
-        class="dialog medium picker"
-        onPointerDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.stopPropagation();
-            props.onClose();
-          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            move(e.key === 'ArrowDown' ? 1 : -1);
-          } else if (e.key === 'Enter') {
-            e.preventDefault();
-            pick(current());
-          }
-        }}
-      >
-        <header>
+    <Dialog
+      class="medium picker"
+      head={
+        <>
           <Icon name="search" size={12} />
           <input ref={input} class="q" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} placeholder={tl('Search indicators')} aria-label={tl('Search indicators')} />
-          <button class="x" onClick={() => props.onClose()}>
-            {tl('esc ✕')}
-          </button>
-        </header>
-        <nav class="ind-tabs" role="tablist" aria-label={tl('Which indicators')}>
-          <For each={TABS}>
-            {(t) => (
-              <button role="tab" aria-selected={tab() === t.id} classList={{ on: tab() === t.id }} onClick={() => choose(t.id)}>
-                <Show when={t.id !== 'built-in'}>
-                  <Icon name="ice" size={11} />
-                </Show>
-                {tl(t.label)}
-                <Show when={q()}>
-                  <span class="n">{found()[t.id].length}</span>
-                </Show>
-              </button>
-            )}
-          </For>
-        </nav>
-        <div class="list" ref={list} role="listbox">
-          <Show when={tab() !== 'built-in' || defs.state !== 'errored'} fallback={<div class="empty warn">▲ {errorText(defs.error)}</div>}>
-            <Show when={flat().length > 0 || (!q() && tab() === 'built-in')} fallback={<Empty />}>
-              <For each={sections()}>
-                {(section, s) => (
-                  <>
-                    <Show when={tl(section.title)}>
-                      <div class="ind-head">
-                        <span>{tl(section.title)}</span>
-                        <Show when={section.showcase}>
-                          <a class="ind-hint" href="/community.html" target="_blank" rel="noopener" data-tip="Every public script, with its description and source, on a page of its own to share">
-                            {tl('The showcase ↗')}
-                          </a>
-                        </Show>
-                        <Show when={section.title === 'Favourites' && !session() && favourites().length > 0}>
-                          <button
-                            class="ind-hint"
-                            data-tip="Without signing in, your favourites stay in this browser. Sign in with Telegram and they follow you to every device"
-                            onClick={() => {
-                              props.onClose();
-                              setOverlay({ kind: 'settings' });
-                            }}
-                          >
-                            {tl('This browser only · sign in to keep them')}
-                          </button>
-                        </Show>
-                      </div>
-                    </Show>
-                    <Show when={section.title === 'Favourites' && section.items.length === 0}>
-                      <div class="ind-none">
-                        <Icon name="star" size={11} /> {tl('Star an indicator to keep it here')}
-                      </div>
-                    </Show>
-                    <For each={section.items}>{(entry, i) => <Row entry={entry} index={sections().slice(0, s()).reduce((n, x) => n + x.items.length, 0) + i()} />}</For>
-                  </>
-                )}
-              </For>
-            </Show>
+        </>
+      }
+      focus={false}
+      onKey={(e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          move(e.key === 'ArrowDown' ? 1 : -1);
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          pick(current());
+        }
+      }}
+      onClose={() => props.onClose()}
+    >
+      <Tabs
+        class="ind-tabs"
+        label={tl('Which indicators')}
+        items={TABS.map((t) => ({
+          id: t.id,
+          label: (
+            <>
+              <Show when={t.id !== 'built-in'}>
+                <Icon name="ice" size={11} />
+              </Show>
+              {tl(t.label)}
+              <Show when={q()}>
+                <span class="n">{found()[t.id].length}</span>
+              </Show>
+            </>
+          ),
+        }))}
+        value={tab()}
+        onChange={choose}
+      />
+      <div class="list" ref={list} role="listbox">
+        <Show when={tab() !== 'built-in' || defs.state !== 'errored'} fallback={<div class="empty warn">▲ {errorText(defs.error)}</div>}>
+          <Show when={flat().length > 0 || (!q() && tab() === 'built-in')} fallback={<Empty />}>
+            <For each={sections()}>
+              {(section, s) => (
+                <>
+                  <Show when={tl(section.title)}>
+                    <div class="ind-head">
+                      <span>{tl(section.title)}</span>
+                      <Show when={section.showcase}>
+                        <a class="ind-hint" href="/community.html" target="_blank" rel="noopener" data-tip="Every public script, with its description and source, on a page of its own to share">
+                          {tl('The showcase ↗')}
+                        </a>
+                      </Show>
+                      <Show when={section.title === 'Favourites' && !session() && favourites().length > 0}>
+                        <button
+                          class="ind-hint"
+                          data-tip="Without signing in, your favourites stay in this browser. Sign in with Telegram and they follow you to every device"
+                          onClick={() => {
+                            props.onClose();
+                            setOverlay({ kind: 'settings' });
+                          }}
+                        >
+                          {tl('This browser only · sign in to keep them')}
+                        </button>
+                      </Show>
+                    </div>
+                  </Show>
+                  <Show when={section.title === 'Favourites' && section.items.length === 0}>
+                    <div class="ind-none">
+                      <Icon name="star" size={11} /> {tl('Star an indicator to keep it here')}
+                    </div>
+                  </Show>
+                  <For each={section.items}>{(entry, i) => <Row entry={entry} index={sections().slice(0, s()).reduce((n, x) => n + x.items.length, 0) + i()} />}</For>
+                </>
+              )}
+            </For>
           </Show>
-        </div>
-        <footer class="ind-about">
-          <span>{current()?.about ?? blurb()}</span>
-          <button class="dbtn fx-write" data-tip="An indicator of your own, in a few lines of Frost Script" onClick={() => write()}>
-            <Icon name="ice" size={12} /> {tl('New Frost Script')}
-          </button>
-        </footer>
+        </Show>
       </div>
-    </div>
+      <footer class="ind-about">
+        <span>{tl(current()?.about ?? blurb())}</span>
+        <button class="dbtn fx-write" data-tip="An indicator of your own, in a few lines of Frost Script" onClick={() => write()}>
+          <Icon name="ice" size={12} /> {tl('New Frost Script')}
+        </button>
+      </footer>
+    </Dialog>
   );
 }

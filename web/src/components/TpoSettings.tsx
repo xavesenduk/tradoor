@@ -1,16 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * A chart's TPO settings, in the tabs MMT puts them under: the tabs down the
+ * A chart's TPO settings, in tabs: the tabs down the
  * side, each one's fields beside them. Every change applies at once; a value
  * set back to its default is forgotten.
  */
 import { createSignal, For, Index, Match, Show, Switch } from 'solid-js';
 import { ColorField } from './ColorField';
+import { Dialog } from './Dialog';
 import { TPO_SECTIONS, type TpoField } from '../lib/tpo-schema';
 import { CHART_THEME } from '../lib/theme';
-import { parseSessions, serializeSessions, themedTpoColor, TPO_DEFAULTS, tpoValue, withTpoValue, type TpoSession } from '../lib/tpo-settings';
+import { parseSessions, serializeSessions, themedTpoColor, withTpoValue, type TpoSession } from '../lib/tpo-looks';
+import { TPO_DEFAULTS, tpoValue } from '../lib/tpo-settings';
 import { TPO_SPLITS, tpoFits, type ChartPanelState } from '../workspace/model';
 import { doc, patchPanel, timeframeOf } from '../workspace/store';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
 
 const pad = (n: number) => String(n).padStart(2, '0');
 const clock = (m: number) => `${pad(Math.floor(m / 60) % 24)}:${pad(m % 60)}`;
@@ -40,7 +45,7 @@ export function TpoSettings(props: { panel: ChartPanelState; onClose(): void }) 
               <input
                 class="box num"
                 value={clock(s().start)}
-                aria-label={`Session ${i + 1} start, UTC`}
+                aria-label={tlf('Session {0} start, UTC', i + 1)}
                 onChange={(e) => {
                   const m = minutes(e.currentTarget.value);
                   if (m === null) e.currentTarget.value = clock(s().start);
@@ -51,15 +56,15 @@ export function TpoSettings(props: { panel: ChartPanelState; onClose(): void }) 
               <input
                 class="box num"
                 value={clock(s().end)}
-                aria-label={`Session ${i + 1} end, UTC`}
+                aria-label={tlf('Session {0} end, UTC', i + 1)}
                 onChange={(e) => {
                   const m = minutes(e.currentTarget.value);
                   if (m === null) e.currentTarget.value = clock(s().end);
                   else change(i, { end: m });
                 }}
               />
-              <ColorField value={s().color} onChange={(c) => change(i, { color: c.slice(0, 7) })} title={`Session ${i + 1} colour`} />
-              <button class="dim" data-tip="Remove this session" aria-label={`Remove session ${i + 1}`} onClick={() => save(list().filter((_, j) => j !== i))}>
+              <ColorField value={s().color} onChange={(c) => change(i, { color: c.slice(0, 7) })} title={tlf('Session {0} colour', i + 1)} />
+              <button class="dim" data-tip="Remove this session" aria-label={tlf('Remove session {0}', i + 1)} onClick={() => save(list().filter((_, j) => j !== i))}>
                 ✕
               </button>
             </div>
@@ -174,48 +179,29 @@ export function TpoSettings(props: { panel: ChartPanelState; onClose(): void }) 
   );
 
   return (
-    <div class="backdrop" onPointerDown={() => props.onClose()}>
-      <div
-        class="dialog tpo-dialog"
-        tabIndex={-1}
-        ref={(el) => queueMicrotask(() => el.focus())}
-        onPointerDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key !== 'Escape') return;
-          e.stopPropagation();
-          props.onClose();
-        }}
-      >
-        <header>
-          <span class="title caps">{tl('TPO settings')}</span>
-          <span class="spacer" />
-          <button class="x" onClick={() => props.onClose()}>
-            {tl('esc ✕')}
-          </button>
-        </header>
-        <div class="set">
-          <nav class="set-nav">
-            <For each={TPO_SECTIONS}>
-              {(section, i) => (
-                <button classList={{ on: tab() === i() }} onClick={() => setTab(i())}>
-                  {tl(section.title)}
-                </button>
-              )}
-            </For>
-          </nav>
-          <div class="tpo-body">
-            <For each={TPO_SECTIONS[tab()]!.fields}>{(field) => <Control field={field} />}</For>
-          </div>
+    <Dialog class="tpo-dialog" title={tl('TPO settings')} onClose={() => props.onClose()}>
+      <div class="set">
+        <nav class="set-nav">
+          <For each={TPO_SECTIONS}>
+            {(section, i) => (
+              <button classList={{ on: tab() === i() }} onClick={() => setTab(i())}>
+                {tl(section.title)}
+              </button>
+            )}
+          </For>
+        </nav>
+        <div class="tpo-body">
+          <For each={TPO_SECTIONS[tab()]!.fields}>{(field) => <Control field={field} />}</For>
         </div>
-        <footer>
-          <button class="btn" data-tip="Every TPO option back to its default, colours to the theme's" onClick={() => patchPanel(props.panel.id, { tpoSettings: {} })}>
-            {tl('Reset')}
-          </button>
-          <button class="btn primary" onClick={() => props.onClose()}>
-            {tl('Close')}
-          </button>
-        </footer>
       </div>
-    </div>
+      <footer>
+        <button class="btn" data-tip="Every TPO option back to its default, colours to the theme's" onClick={() => patchPanel(props.panel.id, { tpoSettings: {} })}>
+          {tl('Reset')}
+        </button>
+        <button class="btn primary" onClick={() => props.onClose()}>
+          {tl('Close')}
+        </button>
+      </footer>
+    </Dialog>
   );
 }

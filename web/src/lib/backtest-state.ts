@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * What a chart's strategy tester keeps in the workspace: which strategy it
  * tests — rules picked from lists, a script written in it, or one of the
@@ -5,6 +8,7 @@
  * checked, as every panel's is (workspace/model). The tester itself, and all
  * it works out, load only when it is opened (components/StrategyTester).
  */
+import type { ChartParts } from '../engine/protocol';
 
 /** A value a rule compares: a bar's price, an indicator of it, or a number. */
 export interface Operand {
@@ -90,6 +94,10 @@ export interface BacktestState {
   inputs: number[];
   settings: BacktestSettings;
   draw: boolean;
+  /** Which parts of it the chart shows. */
+  parts: ChartParts;
+  /** Left on the chart with the tester closed, its trades drawn: set as it is closed, let go by its legend row. */
+  kept: boolean;
   /** Tested forward from this moment: the trades since are reported apart. */
   forwardFrom: number | null;
   /** A notice when the strategy enters or exits on a bar that just closed. */
@@ -131,6 +139,8 @@ export const DEFAULT_SETTINGS = (): BacktestSettings => ({
   split: 0,
 });
 
+export const ALL_PARTS: ChartParts = { arrows: true, side: true, price: true, pnl: true, lines: true, plots: true, back: true };
+
 export const defaultBacktest = (): BacktestState => ({
   open: true,
   height: 300,
@@ -144,6 +154,8 @@ export const defaultBacktest = (): BacktestState => ({
   inputs: [],
   settings: DEFAULT_SETTINGS(),
   draw: true,
+  parts: ALL_PARTS,
+  kept: false,
   forwardFrom: null,
   alerts: false,
 });
@@ -216,6 +228,8 @@ export function readBacktest(raw: unknown): BacktestState | null {
     },
     draw: raw.draw !== false,
     forwardFrom: raw.forwardFrom === null || raw.forwardFrom === undefined ? null : num(raw.forwardFrom, 0, 0, 8.64e15) || null,
+    parts: Object.fromEntries(Object.keys(ALL_PARTS).map((k) => [k, !isObj(raw.parts) || raw.parts[k] !== false])) as unknown as ChartParts,
+    kept: raw.kept === true,
     alerts: raw.alerts === true,
   };
 }

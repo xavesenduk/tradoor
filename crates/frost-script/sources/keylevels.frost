@@ -2,6 +2,7 @@
 // Each week's, month's and year's opening price as a line from the bar it opens
 // on to the bar the next one opens, so past levels stay where they held; and the
 // high and low of each week's Monday, run on a little ahead. UTC weeks, from Monday.
+// Where a bar is as long as the week, month or year, only the newest open is kept.
 
 input show_WO = true "Show weekly open"
 input show_MO = true "Show monthly open"
@@ -43,6 +44,20 @@ state yLabel = na
 fn startLevel(tag, colour) {
   l = line(bar, open, bar, open, color = colour, width = lineWidth, style = style)
   return l
+}
+
+// One that lasted a single bar is that bar's own open: let go as the next begins.
+if isNewWeek and isNewWeek[1] {
+  delete(wLine)
+  delete(wLabel)
+}
+if isNewMonth and isNewMonth[1] {
+  delete(mLine)
+  delete(mLabel)
+}
+if isNewYear and isNewYear[1] {
+  delete(yLine)
+  delete(yLabel)
 }
 
 if isNewWeek and show_WO {

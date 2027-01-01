@@ -1,12 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
 import type { StudyDefinition } from '../engine/protocol.ts';
-import { anotherId, CATEGORIES, defaultId, entries, instanceLabel, LAYER_DEFS, searchEntries, studyPlots, toHex } from './study-schema.ts';
+import { anotherId, CATEGORIES, currentDefault, defaultId, entries, instanceLabel, LAYER_DEFS, paramOrder, paramUi, savedDefault, searchEntries, startingStyles, startingValues, studyId, studyNumbers, studyPlots, toHex, withValueRows } from './study-schema.ts';
 
 const param = (name: string, value: number, min = 1, max = 1000, step = 1) => ({ name, default: value, min, max, step });
 const defs: StudyDefinition[] = [
   { kind: 'ema', short: 'EMA', group: 'price', params: [param('length', 50)] },
-  { kind: 'vwap', short: 'VWAP', group: 'price', params: [param('anchor', 0, 0, 3), param('band1', 1, 0, 10, 0.1), param('band2', 0, 0, 10, 0.1), param('band3', 0, 0, 10, 0.1)] },
+  { kind: 'vwap', short: 'VWAP', group: 'price', params: [param('anchor', 0, 0, 4), param('band1', 1, 0, 10, 0.1), param('band2', 0, 0, 10, 0.1), param('band3', 0, 0, 10, 0.1), param('source', 0, 0, 8), param('offset', 0, -500, 500), param('mode', 0, 0, 1), param('hide', 0, 0, 1), param('timeframe', 0, 0, 12), param('wait', 1, 0, 1)] },
   { kind: 'avwap', short: 'Multi-VWAP', group: 'price', params: [] },
   { kind: 'rsi', short: 'RSI', group: 'pct', params: [param('length', 14)] },
   { kind: 'macd', short: 'MACD', group: 'macd', params: [param('fast', 12), param('slow', 26), param('signal', 9)] },
@@ -41,6 +44,17 @@ Deno.test('a study’s first id is its defaults, and another takes a value not y
   assertEquals(anotherId(defs[2]!, ['avwap']), null, 'nothing to tell a second one apart by');
 });
 
+Deno.test('the inputs vwap gained are written only where set, as the engine writes its id', () => {
+  const vwap = defs[1]!;
+  assertEquals(studyId(vwap, [0, 1, 0, 0, 0, 0, 0, 0, 0, 1]), 'vwap:0:1:0:0', 'the id charts already hold');
+  assertEquals(studyId(vwap, [1, 1, 2, 0, 4, -3, 1, 0, 6, 1]), 'vwap:1:1:2:0:4:-3:1:0:6');
+  assertEquals(studyId(defs[4]!, [12, 26, 9]), 'macd:12:26:9', 'every other study writes them all');
+  assertEquals(anotherId(vwap, ['vwap:0:1:0:0'], [0, 1, 0, 0, 4, 0, 0, 0, 0, 1]), 'vwap:1:1:0:0:4', 'another from the inputs it starts with');
+  assertEquals(paramOrder('vwap', 10), [7, 0, 4, 5, 6, 1, 2, 3, 8, 9], 'hide on 1D first, then the anchor and source');
+  assertEquals(paramOrder('vwap', 4), [0, 1, 2, 3], 'an engine from before has the first four');
+  assertEquals(paramOrder('macd', 3), [0, 1, 2]);
+});
+
 Deno.test('what a new indicator paints besides lines has a row of its own', () => {
   const keys = (id: string) => studyPlots(id, []).map((p) => p.key);
   assertEquals(keys('sessions'), ['asia', 'london', 'ny']);
@@ -62,13 +76,24 @@ Deno.test('a vwap lists its value area, shading and last period’s levels', () 
   assertEquals(studyPlots('vwap:0:0:0:0', ['vwap', 'prevVwap'].map(line)).map((p) => p.key), ['vwap', 'prevVwap'], 'no band, no shading');
 });
 
+Deno.test('each value label has a switch on every study with one, Volume as the rest', () => {
+  const rows = [['name', 'indNames'], ['values', 'indValues'], ['edge', 'indEdges']];
+  const of = (plots: readonly { key: string; follows?: string }[]) => plots.filter((p) => p.follows).map((p) => [p.key, p.follows]);
+  assertEquals(of(withValueRows('supertrend:10:3:5:0', [])), rows);
+  assertEquals(of(withValueRows('fx-tradoor.obv:0', [])), rows, 'a script too');
+  assertEquals(of(LAYER_DEFS.find((l) => l.id === 'volume')!.plots), rows);
+  assertEquals(withValueRows('sessions', []), [], 'boxes have none');
+});
+
 Deno.test('the picker says which one is on the chart', () => {
   assertEquals(instanceLabel('ema:50'), '50');
   assertEquals(instanceLabel('bb:20:2.5'), '20 2.5');
   assertEquals(instanceLabel('keylevels'), 'On chart');
+  assertEquals(instanceLabel('fx-tradoor.cvdaggregated:1:0:0:1'), 'On chart', 'a script’s settings, not read in a row');
   assertEquals(instanceLabel('vwap:0:1:0:0'), 'On chart');
   assertEquals(instanceLabel('vpvr:24:70:30:0'), 'On chart');
   assertEquals(instanceLabel('keltner:20:2:10'), '20 2 10');
+  assertEquals(instanceLabel('supertrend:10:3:5:0'), '10 3', 'its length and multiplier');
 });
 
 Deno.test('the engine’s colours read back as the colour field’s', () => {
@@ -85,4 +110,90 @@ Deno.test('the style tab lists what a study draws, and what only carries values 
   assertEquals(studyPlots('keylevels', [{ id: 'keylevels:wo', label: 'WO', color: '#fffcbc', width: 0 }]).map((p) => [p.key, p.label, p.width]), [['wo', 'Weekly open', 1]], 'levels draw as segments');
   assertEquals(studyPlots('macd:12:26:9', [{ id: 'macd:12:26:9:histogram', label: 'Histogram', color: '#000', width: 1 }, { id: 'macd:12:26:9:macd', label: 'MACD', color: '#000', width: 1 }]).map((p) => p.key), ['histogram', 'histogramDown', 'macd']);
   assertEquals(studyPlots('rsi:14', [{ id: 'rsi:14:rsi', label: 'RSI 14', color: '#000', width: 1 }]).at(-1)?.owner, 'pct', 'the guides are the pane’s');
+});
+
+Deno.test('every indicator in a pane of its own has guides to set, one over the bars none', () => {
+  const guides = (kind: string, group?: string) => [studyNumbers(kind, group).map((n) => [n.owner ?? 'own', n.key, n.default]), studyPlots(`${kind}:1`, [], group).filter((p) => p.guides).map((p) => [p.owner ?? 'own', p.key])];
+  const own = [[['own', 'upper', NaN], ['own', 'lower', NaN]], [['own', 'guides'], ['own', 'guideTags']]];
+  for (const [kind, group] of [['macd', 'macd'], ['atr', 'atr'], ['volumedelta', 'delta'], ['cvd', 'cvd'], ['oi', 'oi'], ['vwap', 'volume'], ['fx-abc', 'fx0']] as const) assertEquals(guides(kind, group), own, kind);
+  for (const kind of ['rsi', 'stochrsi']) assertEquals(guides(kind, 'pct'), [[['pct', 'upper', 80], ['pct', 'lower', 20]], [['pct', 'guides'], ['pct', 'guideTags']]], kind);
+  for (const kind of ['ema', 'bb', 'vwap', 'fx-abc']) assertEquals(guides(kind, 'price'), [[], []], kind);
+});
+
+Deno.test('saved inputs are started with where the study still takes them', () => {
+  const def = { params: [param('length', 14), param('smooth', 3, 1, 10)] };
+  assertEquals(startingValues(def, null), [14, 3], 'none saved: its usual ones');
+  assertEquals(startingValues(def, { params: [21, 5], styles: {} }), [21, 5]);
+  assertEquals(startingValues(def, { params: [21, 50], styles: {} }), [21, 3], 'out of range now, as a script changed since might be');
+  assertEquals(startingValues({ params: [...def.params, param('signal', 9)] }, { params: [21], styles: {} }), [21, 3, 9], 'an input added since keeps its default');
+});
+
+Deno.test('a study saved as the default keeps its own styles by kind and the pane’s by owner', () => {
+  const styles = { 'rsi:21/rsi': '#ff0000,2,', 'pct/upper': '70', 'ema:50/ema': '#00ff00,,', 'rsi:14/rsi': '#0000ff,,' };
+  const saved = currentDefault('rsi', 'rsi:21', [21], styles, ['pct']);
+  assertEquals(saved, { params: [21], styles: { 'rsi/rsi': '#ff0000,2,', 'pct/upper': '70' } }, 'another study’s and another RSI’s are not this one’s');
+  // Added as rsi:21 to a chart whose pane has a lower guide of its own and an upper one: the saved upper does not move it.
+  const chart = { 'pct/upper': '75', 'ema:50/ema': '#00ff00,,' };
+  assertEquals(startingStyles(chart, 'rsi', 'rsi:21', saved), { 'pct/upper': '75', 'ema:50/ema': '#00ff00,,', 'rsi:21/rsi': '#ff0000,2,' });
+  assertEquals(startingStyles({}, 'rsi', 'rsi:21', saved), { 'pct/upper': '70', 'rsi:21/rsi': '#ff0000,2,' });
+  assertEquals(startingStyles(chart, 'rsi', 'rsi:21', null), chart);
+});
+
+Deno.test('cvd is filed with the flow studies, lists its plots by display, and saves as a default', () => {
+  const cvd: StudyDefinition = { kind: 'cvd', short: 'CVD', group: 'cvd', params: [param('reset', 0, 0, 5), param('view', 0, 0, 1), param('smooth', 0, 0, 1000)] };
+  const entry = entries([cvd])[0]!;
+  assertEquals([entry.name, entry.category, entry.where], ['Cumulative Volume Delta', 'Flow and positioning', 'own pane']);
+  assertEquals(searchEntries(entries([...defs, cvd]), 'cvd')[0]?.id, 'cvd');
+  assertEquals(defaultId(cvd), 'cvd:0:0:0');
+  assertEquals(anotherId(cvd, ['cvd:0:0:0']), 'cvd:1:0:0', 'one that starts again each session');
+  assertEquals(instanceLabel('cvd:2:1:20'), 'On chart');
+  assertEquals(paramUi('cvd', cvd.params[0]!).options?.[5], 'Quarter');
+  assertEquals(paramUi('cvd', cvd.params[1]!).options, ['Line', 'Candles']);
+
+  const line = (id: string, key: string, width: number) => ({ id: `${id}:${key}`, label: key, color: '#2962ff', width });
+  const keys = (id: string, lines: ReturnType<typeof line>[]) => studyPlots(id, lines).map((p) => [p.key, p.label]);
+  assertEquals(keys('cvd:0:0:20', [line('cvd:0:0:20', 'cvd', 1.5), line('cvd:0:0:20', 'ema', 1)]), [['cvd', 'CVD'], ['ema', 'EMA of CVD'], ['zero', 'Zero line']]);
+  const candles = 'cvd:0:1:0';
+  assertEquals(keys(candles, ['open', 'high', 'low', 'cvd'].map((k) => line(candles, k, 0))), [['up', 'Rising'], ['down', 'Falling'], ['zero', 'Zero line']], 'candles: their colours, the line unstroked');
+  const zero = studyPlots('cvd:0:0:0', [])[0]!;
+  assertEquals([zero.theme, zero.pattern, zero.noToggle], ['text', '1', undefined], 'dashed, and can be hidden');
+  assertEquals([zero.level, studyPlots('cvd:0:0:0', [line('cvd:0:0:0', 'cvd', 1.5)])[0]!.level], [true, undefined], 'neither steps nor an area, as the line can be');
+
+  const styles = { 'cvd:1:1:9/up': '#00ff00,,', 'cvd:1:1:9/zero': ',2,0', 'cvd:0:0:0/cvd': '#ff0000,,' };
+  const saved = currentDefault('cvd', 'cvd:1:1:9', [1, 1, 9], styles, []);
+  assertEquals(saved, { params: [1, 1, 9], styles: { 'cvd/up': '#00ff00,,', 'cvd/zero': ',2,0' } });
+  assertEquals(startingValues(cvd, saved), [1, 1, 9]);
+  assertEquals(startingStyles({}, 'cvd', 'cvd:1:1:9', saved), { 'cvd:1:1:9/up': '#00ff00,,', 'cvd:1:1:9/zero': ',2,0' });
+});
+
+Deno.test('another of a Frost Script sets its first setting that can be otherwise', () => {
+  const fx = {
+    kind: 'fx-tradoor.cvdaggregated',
+    short: 'CVD Aggregated',
+    group: 'formula',
+    params: [
+      { name: 'kind', default: 0, min: 0, max: 2, step: 1, kind: 'choice' as const, options: ['Perp', 'Spot', 'Both'] },
+      { name: 'binance', default: 1, min: 0, max: 1, step: 1, kind: 'bool' as const },
+      { name: 'height', default: 30, min: 10, max: 80, step: 1, kind: 'number' as const },
+    ],
+  };
+  assertEquals(anotherId(fx, ['fx-tradoor.cvdaggregated']), 'fx-tradoor.cvdaggregated:1:1:30', 'spot beside the perpetuals');
+  assertEquals(anotherId(fx, ['fx-tradoor.cvdaggregated', 'fx-tradoor.cvdaggregated:1:1:30']), 'fx-tradoor.cvdaggregated:2:1:30');
+  const colour = { ...fx, params: [{ name: 'c', default: 255, min: 0, max: 4_294_967_295, step: 1, kind: 'colour' as const }] };
+  assertEquals(anotherId(colour, ['fx-x']), null, 'a colour alone tells none apart');
+});
+
+Deno.test('the flow marks take minutes or single orders, a unit, a smallest size for each unit, and numbers on or off', () => {
+  const inputs = studyNumbers('flow');
+  assertEquals(inputs.map((i) => i.key), ['orders', 'coins', 'minUsd', 'minCoins', 'numbers']);
+  const shown = (coins: number) => inputs.filter((i) => !i.when || (i.when[0] === 'coins' && i.when[1] === coins)).map((i) => i.key);
+  assertEquals(shown(0), ['orders', 'coins', 'minUsd', 'numbers']);
+  assertEquals(shown(1), ['orders', 'coins', 'minCoins', 'numbers']);
+  assertEquals(inputs.filter((i) => i.size).every((i) => Number.isNaN(i.default)), true, 'left empty, the Flow panel’s size counts');
+});
+
+Deno.test('a default saved for one of tradoor’s own scripts is read back, as a built-in’s is', () => {
+  const saved = { params: [1_000_000, 1], styles: {} };
+  for (const kind of ['flow', 'fx-tradoor.flowmarks', 'fx-abc123']) assertEquals(savedDefault({ [kind]: saved }, kind), saved, kind);
+  for (const kind of ['', '.flow', 'a/b', '__proto__']) assertEquals(savedDefault({ [kind]: saved }, kind), null, kind);
 });

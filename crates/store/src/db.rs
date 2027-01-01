@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 use tokio_postgres::{Client, NoTls};
 use tradoor_codec::manifest::Manifest;
 use tradoor_core::time::{iso_date, parse_iso};
@@ -97,6 +100,21 @@ impl Db {
             )
             .await?;
         Ok(())
+    }
+
+    /// Markets whose newest backfill failed, and what it said.
+    pub async fn failed_backfills(&self) -> Result<Vec<(MarketRef, String)>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "SELECT market, coalesce(error, '') FROM
+                   (SELECT DISTINCT ON (market) market, status, error FROM ingest_run
+                    WHERE job = 'backfill' AND market IS NOT NULL ORDER BY market, started_at DESC) newest
+                 WHERE status = 'failed'",
+                &[],
+            )
+            .await?;
+        Ok(rows.iter().filter_map(|r| Some((MarketRef::parse(r.get::<_, &str>(0))?, r.get(1)))).collect())
     }
 
     pub async fn record_gap(&self, market: &MarketRef, base: &str, from_open: i64, to_open: i64, reason: &str) -> Result<(), StoreError> {

@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The app's own tooltips, in place of the browser's `title`: any element with
  * `data-tip` shows it after a short rest, placed below it — or above, near the
  * bottom of the window — and kept on screen. Once one is showing, the next
  * comes at once, as moving along a toolbar expects. Keyboard focus shows it
- * too. One element serves every tooltip; nothing is added per element.
+ * too, and a click or a tap where the element is marked `data-tap`: a finger
+ * has no hover. One element serves every tooltip; nothing is added per element.
  */
 
 import { tl } from './i18n';
@@ -33,8 +37,11 @@ export function installTooltips(): void {
   label(document.body);
   new MutationObserver((records) => {
     for (const r of records) {
-      if (r.type === 'attributes') label(r.target as Element);
-      else for (const node of r.addedNodes) if (node.nodeType === 1) label(node as Element);
+      if (r.type === 'attributes') {
+        label(r.target as Element);
+        // Its words changed while they show, as the clock's price does along the crosshair.
+        if (r.target === target && tip.classList.contains('show')) show(target);
+      } else for (const node of r.addedNodes) if (node.nodeType === 1) label(node as Element);
     }
   }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-tip'] });
 
@@ -96,6 +103,13 @@ export function installTooltips(): void {
     }
   });
   document.addEventListener('focusout', hide);
+  document.addEventListener('click', (e) => {
+    const el = tipped(e.target);
+    if (el?.dataset.tap === undefined) return;
+    hide();
+    target = el;
+    show(el);
+  });
   for (const kind of ['pointerdown', 'keydown', 'wheel'] as const) document.addEventListener(kind, hide, { capture: true, passive: true });
   addEventListener('scroll', hide, { capture: true, passive: true });
   addEventListener('blur', hide);

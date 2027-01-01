@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Which calendar period a partition file covers.
 //!
 //! History is split into CLOSED periods, so every file is immutable once written
@@ -45,6 +48,14 @@ impl Period {
             Self::Year(_) => Tier::Year,
             Self::Month(..) => Tier::Month,
             Self::Day(..) => Tier::Day,
+        }
+    }
+
+    /// The month a day is in; a month or year is itself.
+    pub fn month(self) -> Self {
+        match self {
+            Self::Day(y, m, _) => Self::Month(y, m),
+            other => other,
         }
     }
 

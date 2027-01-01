@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** What a gateway answers for a server it did not reach: Cloudflare's 52x and 530 among them. */
 const UNREACHED: ReadonlySet<number> = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
 /** Cloudflare gives up on a server only after 20 s; one that can answer has long since started to. */

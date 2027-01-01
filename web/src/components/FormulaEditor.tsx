@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The Frost Script editor: the reader's formulas and the examples down one side,
  * the text on the other, checked as it is typed — a mistake is shown by its
@@ -17,7 +20,7 @@ import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { doc, marketOf, patchPanel, timeframeOf } from '../workspace/store';
 import { mendable, mendPaste, mendScript, type Mended } from '../lib/mend';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
 
 const CHECK_MS = 250;
 /** A description, in characters: at least, to share the script, and at most (bins/server scripts). */
@@ -97,7 +100,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
     setBusy(true);
     try {
       if (shared() && !username()) throw new Error('choose your username first: public scripts are shared under it');
-      if (shared() && short() > 0) throw new Error(`describe it first, in ${SHARED_ABOUT} characters at least: what it shows, and how to read it`);
+      if (shared() && short() > 0) throw new Error(tlf('describe it first, in {0} characters at least: what it shows, and how to read it', SHARED_ABOUT));
       const kept = await saveFormula({ id: id(), name: name(), source: source(), public: shared(), about: about(), preview: shared() ? preview() : undefined });
       setId(kept.id);
       setName(kept.name);
@@ -157,6 +160,18 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
     area.setSelectionRange(at, at);
   };
 
+  /** The error as text to paste into an AI chat: where, what, and the line it is on. */
+  const copyError = async (line: number, col: number, message: string) => {
+    const row = line > 0 ? source().split('\n')[line - 1] : undefined;
+    const text = line > 0 ? `Frost Script error, line ${line}, column ${col}: ${message}${row === undefined ? '' : `\n${line} | ${row}`}` : `Frost Script error: ${message}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ tone: 'info', title: 'Copied the error' });
+    } catch (e) {
+      toast({ tone: 'warn', title: 'Not copied', body: errorText(e) });
+    }
+  };
+
   const onKey = (e: KeyboardEvent) => {
     e.stopPropagation();
     if (e.key === 'Escape') close();
@@ -176,7 +191,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
 
   // Read ahead, so a click copies at once: some browsers allow the clipboard only while the click is fresh.
   let aiText: Promise<string> | null = null;
-  const readAiText = () => (aiText ??= fetch(AI_TEXT).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`the instructions did not load (${r.status})`)))));
+  const readAiText = () => (aiText ??= fetch(AI_TEXT).then((r) => (r.ok ? r.text() : Promise.reject(new Error(tlf('the instructions did not load ({0})', r.status))))));
   let aiReady = '';
   onMount(() => void readAiText().then((t) => (aiReady = t), () => (aiText = null)));
   const copyAi = async () => {
@@ -185,7 +200,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
       toast({ tone: 'info', title: 'Copied the instructions for an AI', body: 'Paste them into Claude, ChatGPT, Gemini or another AI chat, then your Pine Script v6 indicator. Paste its answer here, and it is checked as usual.' });
     } catch (e) {
       aiText = null;
-      toast({ tone: 'warn', title: 'Not copied', body: `${errorText(e)}. They are on the docs page as well.` });
+      toast({ tone: 'warn', title: 'Not copied', body: tlf('{0}. They are on the docs page as well.', errorText(e)) });
     }
   };
 
@@ -239,7 +254,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
               </div>
             </Show>
             <Show when={removed()}>
-              <div class="fx-banner warn">{tl('Removed by the moderator')}{current()?.why ? `: ${current()!.why}` : ''}. It runs for no one, and cannot be changed; you can still delete it.</div>
+              <div class="fx-banner warn">{tl('Removed by the moderator')}{current()?.why ? `: ${current()!.why}` : ''}{tl('. It runs for no one, and cannot be changed; you can still delete it.')}</div>
             </Show>
             <div class="fx-row">
               <input class="dinput fx-name" value={name()} maxLength={40} aria-label={tl('Name')} onInput={(e) => setName(e.currentTarget.value)} />
@@ -266,7 +281,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
                 value={about()}
                 disabled={removed()}
                 aria-label={tl('Description')}
-                placeholder={`What it shows, and how to read it. Needed to share it: ${SHARED_ABOUT} characters at least.`}
+                placeholder={tlf('What it shows, and how to read it. Needed to share it: {0} characters at least.', SHARED_ABOUT)}
                 onInput={(e) => setAbout(e.currentTarget.value)}
               />
             </Show>
@@ -277,7 +292,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
                   fallback={
                     <div class="fx-claim">
                       <span>
-                        {tl('Shared scripts go under your')} <b>{tl('username')}</b>{tl(', in place of your Telegram name. Choose it once: it can never be changed, and stays with this Telegram account.')}
+                        {tl('Shared scripts go under your')} <b>{tl('username')}</b>{tl(', in place of your Telegram name. You can change it later in Settings.')}
                       </span>
                       <UsernameClaim button="dbtn" />
                     </div>
@@ -286,7 +301,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
                   {(u) => (
                     <Show when={short() === 0} fallback={<span class="warn">{tl('Describe it to share it:')} {short()} {tl('more characters. Say what it shows, and how to read it.')}</span>}>
                       <span>
-                        {saved()?.shared ? 'Shared in the Community as' : 'Saved, it is shared in the Community as'} <b>@{u()}</b>{tl(', on every chart it is added to, and on the')}{' '}
+                        {saved()?.shared ? tl('Shared in the Community as') : tl('Saved, it is shared in the Community as')} <b>@{u()}</b>{tl(', on every chart it is added to, and on the')}{' '}
                         <a href="/community.html" target="_blank" rel="noopener">
                           {tl('showcase ↗')}
                         </a>
@@ -339,7 +354,7 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
               {(m) => (
                 <div class="fx-mend done">
                   <span>
-                    <b>{tl('Mended:')}</b> {m().changes.join(' · ') || 'nothing to change'}.
+                    <b>{tl('Mended:')}</b> {m().changes.join(' · ') || tl('nothing to change')}.
                   </span>
                   <Show when={m().left.length > 0}>
                     <ul>
@@ -355,15 +370,23 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
                 {(r) => {
                   return r.ok ? (
                     <span class="ok">
-                      {tl('✓ Checks ·')} {r.ownPane ? 'its own pane' : 'on price'} · {r.inputs.length} {r.inputs.length === 1 ? 'setting' : 'settings'} · {r.plots.length} {r.plots.length === 1 ? 'line' : 'lines'}
+                      {tl('✓ Checks ·')} {r.ownPane ? tl('its own pane') : tl('on price')} · {r.inputs.length} {r.inputs.length === 1 ? tl('setting') : tl('settings')} · {r.plots.length} {r.plots.length === 1 ? tl('line') : tl('lines')}
                       {r.marks.length > 0 ? ` · ${r.marks.length} ${r.marks.length === 1 ? 'mark' : 'marks'}` : ''}
-                      {r.draws ? ' · shapes' : ''}
+                      {r.draws ? tl(' · shapes') : ''}
                     </span>
                   ) : (
-                    <button class="warn fx-error" onClick={() => jump(r.line, r.col)}>
-                      ▲ {r.line > 0 ? `Line ${r.line}, column ${r.col}: ` : ''}
-                      {r.message}
-                    </button>
+                    <span class="warn fx-error">
+                      ▲{' '}
+                      <Show when={r.line > 0}>
+                        <button class="fx-at" data-tip="Go to it" onClick={() => jump(r.line, r.col)}>
+                          {tlf('Line {0}, column {1}:', r.line, r.col)}
+                        </button>{' '}
+                      </Show>
+                      <span class="fx-msg">{r.message}</span>{' '}
+                      <button class="fx-copy" data-tip="Copy the error and its line, for an AI" onClick={() => void copyError(r.line, r.col, r.message)}>
+                        {tl('Copy')}
+                      </button>
+                    </span>
                   );
                 }}
               </Show>
@@ -384,11 +407,11 @@ export function FormulaEditor(props: { id?: string; seed?: { name: string; sourc
                     {tl('Bars:')} <code>open high low close volume hl2 hlc3 ohlc4 tr bar time</code>{tl(', and')} <code>day week month year</code>{tl(', which change as a new one begins.')} <code>na</code> {tl('is no value.')}
                   </p>
                   <p>
-                    {tl('Remembering past bars, outside')} <code>if</code> {tl('and')} <code>for</code>: <code>sma ema rma stdev highest lowest sum rsi atr change crossover crossunder barssince valuewhen changed</code>. Anywhere:{' '}
+                    {tl('Remembering past bars, outside')} <code>if</code> {tl('and')} <code>for</code>: <code>sma ema rma stdev highest lowest sum rsi atr change crossover crossunder barssince valuewhen changed cum delta cvd</code>. Anywhere:{' '}
                     <code>abs sqrt log exp pow round floor ceil min max clamp nz isna</code>.
                   </p>
                   <p>
-                    {tl('Drawing:')} <code>plot(value, "Title", colour, width)</code>, <code>histogram</code>, <code>hline(80, "Upper")</code>, <code>fill("Upper", "Lower")</code>, <code>mark(condition, "Buy", below, green)</code>. <code>pane own</code> {tl('draws below the chart. Settings:')} <code>input length = 14 min 2 max 500 "Length"</code>.
+                    {tl('Drawing:')} <code>plot(value, "Title", colour, width)</code>, <code>histogram</code>, <code>candles(open, high, low, close)</code>, <code>hline(80, "Upper")</code>, <code>fill("Upper", "Lower")</code>, <code>mark(condition, "Buy", below, green)</code>. <code>pane own</code> {tl('draws below the chart. Settings:')} <code>input length = 14 min 2 max 500 "Length"</code>.
                   </p>
                   <p>
                     {tl('A strategy, for the chart\'s strategy tester:')} <code>long(condition)</code>, <code>short(condition)</code>, <code>exit(condition)</code>, <code>stop(price)</code>, <code>target(price)</code>; <code>inlong inshort entryprice barsheld</code> {tl('read its position.')}

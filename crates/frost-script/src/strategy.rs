@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Backtesting: the orders a strategy script gives, filled bar by bar as an
 //! exchange would fill them, with nothing taken from a bar not yet closed.
 //!

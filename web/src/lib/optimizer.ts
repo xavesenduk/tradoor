@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The strategy tester's optimizer: a strategy run over a chart's bars once for
  * each pair of settings on a grid, in workers of their own (engine/backtest-worker),

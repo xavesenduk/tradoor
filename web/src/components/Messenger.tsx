@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * tradoor messenger: one room for everyone with tradoor open, beside the GitHub
  * mark. Anyone may write; a signed-in account with a username writes as
@@ -5,10 +8,13 @@
  * refuses (links in any spelling, floods, the muted), is in bins/server
  * messenger. Every message is put on the page as text, never as markup.
  *
- * Loaded the first time it is opened; while open and on screen it asks for
- * what is new every few seconds, and nothing while it is shut.
+ * Its newest few messages are read once in the background (`warm`), and those
+ * last shown are kept while it is shut: it opens on them at once, and the
+ * server's list takes their place as it answers. The older are read as the list
+ * is scrolled up; while open and on screen it asks for what is new every few
+ * seconds, and nothing while it is shut.
  */
-import { createResource, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { batch, createResource, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import { api, catalog, errorText, type MessengerMessage, type Product } from '../lib/api';
 import { dayOf, watchDay } from '../lib/day-feed';
@@ -16,16 +22,21 @@ import { formatPct, formatPrice } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { setPanelMarket, targetChart } from '../workspace/store';
 import { session } from '../lib/owner';
-import { noteOnline, online } from '../lib/presence';
+import { noteOnline, online, seeDev } from '../lib/presence';
 import { username } from '../lib/username';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
+
+/** The developer's account: usernames are one to an account whatever their case, and a guest never signs. */
+const DEV = '@rsalianto';
+const byDev = (m: MessengerMessage) => m.signed && m.name.toLowerCase() === DEV;
 
 const EVERY_MS = 2500;
 const MAX_CHARS = 300;
 /** The ones a trader reaches for; any other can be typed or pasted. */
 const EMOJI = ['👍', '👎', '😂', '🤣', '😅', '😊', '😎', '🤔', '😭', '😡', '🙏', '👏', '🔥', '🚀', '🌙', '💎', '🙌', '💪', '🤝', '👀', '❤️', '💯', '✅', '❌', '⚠️', '📈', '📉', '💰', '💸', '🐂', '🐻', '🐋', '🎯', '⏳', '☕', '🎉', '😴', '🤡', '💀', '🤑'];
 
-const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+/** When a message was sent, short: "2 Dec 14:05". */
+const clock = (ms: number) => new Date(ms).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).replace(',', '');
 
 // ---------------------------------------------------------------- $BTC, priced
 
@@ -90,7 +101,7 @@ function Cashtag(props: { tag: string }) {
           <button
             class="cashtag"
             classList={{ bull: (change() ?? 0) > 0, bear: (change() ?? 0) < 0 }}
-            data-tip={`${p.symbol} · open it on the chart`}
+            data-tip={tlf('{0} · open it on the chart', p.symbol)}
             onClick={() => {
               const chart = targetChart();
               if (chart) setPanelMarket(chart.id, p.market);
@@ -114,15 +125,50 @@ function Text(props: { text: string }) {
   );
 }
 
+// ---------------------------------------------------------------- what was said, kept while it is shut
+
+const [messages, setMessages] = createSignal<MessengerMessage[]>([]);
+const [loaded, setLoaded] = createSignal(false);
+/** The moderator's brake: only accounts with a username write while it is on. */
+const [accountsOnly, setAccountsOnly] = createSignal(false);
+let last = 0;
+/** Older messages held by the server than the oldest here: read when the list is scrolled to its top. */
+let more = false;
+let newestAt = 0;
+let newest: Promise<void> | null = null;
+
+/** The newest few as the server has them, in place of those kept: one taken down since is gone. The same message stays the same row. */
+function readNewest(): Promise<void> {
+  newest ??= api
+    .messenger(0)
+    .then((r) => {
+      const had = new Map(messages().map((m) => [m.id, m]));
+      const now = r.messages.map((m) => had.get(m.id) ?? m);
+      more = r.more === true;
+      last = Math.max(0, ...now.map((m) => m.id));
+      newestAt = Date.now();
+      batch(() => {
+        if (now.length !== had.size || now.some((m) => !had.has(m.id))) setMessages(now);
+        setAccountsOnly(r.accountsOnly === true);
+        setLoaded(true);
+      });
+      noteOnline(r.online);
+    })
+    .finally(() => (newest = null));
+  return newest;
+}
+
+/** Read before it is opened, for it to open at once; not again within this long. */
+const WARM_MS = 30_000;
+export function warm(): void {
+  if (document.visibilityState === 'visible' && Date.now() - newestAt > WARM_MS) void readNewest().catch(() => undefined);
+}
+
 export function Messenger(props: { onClose(): void }) {
-  const [messages, setMessages] = createSignal<MessengerMessage[]>([]);
-  const [loaded, setLoaded] = createSignal(false);
   const [text, setText] = createSignal('');
   const [error, setError] = createSignal<string | null>(null);
   const [sending, setSending] = createSignal(false);
   const [emoji, setEmoji] = createSignal(false);
-  /** The moderator's brake: only accounts with a username write while it is on. */
-  const [accountsOnly, setAccountsOnly] = createSignal(false);
   /** Messages this tab reported, so each says so. */
   const [reported, setReported] = createSignal<ReadonlySet<number>>(new Set());
   const report = async (id: number) => {
@@ -135,34 +181,69 @@ export function Messenger(props: { onClose(): void }) {
   };
   let list!: HTMLDivElement;
   let input!: HTMLTextAreaElement;
-  let last = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   let asking = false;
+  let older = false;
+  /** The kept ones have been read against the server's since it was opened. */
+  let current = false;
 
   /** At the foot of the list, or near it: only then does a new message carry it down. */
   const atFoot = () => list.scrollHeight - list.scrollTop - list.clientHeight < 60;
   const toFoot = () => queueMicrotask(() => (list.scrollTop = list.scrollHeight));
 
+  /** The developer's among those here are seen. */
+  const seen = () => seeDev(Math.max(0, ...messages().filter(byDev).map((m) => m.at)));
+
   const take = (got: MessengerMessage[], gone: number[]) => {
-    const down = !loaded() || atFoot();
+    const down = atFoot();
     const have = new Set(messages().map((m) => m.id));
     const fresh = got.filter((m) => !have.has(m.id));
     const cut = new Set(gone);
     if (fresh.length === 0 && !messages().some((m) => cut.has(m.id))) return;
     setMessages((ms) => [...ms.filter((m) => !cut.has(m.id)), ...fresh].slice(-200));
     for (const m of fresh) last = Math.max(last, m.id);
+    seen();
     if (down) toFoot();
   };
+
+  /** The few before the oldest here, put above it with the list kept where it was. */
+  const earlier = async () => {
+    const first = messages()[0];
+    if (!more || older || !first) return;
+    older = true;
+    try {
+      const r = await api.messenger(0, first.id);
+      more = r.more === true;
+      const have = new Set(messages().map((m) => m.id));
+      const got = r.messages.filter((m) => !have.has(m.id) && m.id < first.id);
+      if (got.length === 0) return;
+      const height = list.scrollHeight;
+      setMessages((ms) => [...got, ...ms]);
+      list.scrollTop += list.scrollHeight - height;
+    } catch {
+      // Asked again on the next scroll.
+    } finally {
+      older = false;
+    }
+  };
+  const onScroll = () => list.scrollTop < 80 && void earlier();
 
   const ask = async () => {
     if (asking || document.visibilityState !== 'visible') return;
     asking = true;
     try {
+      if (!current) {
+        const down = !loaded() || atFoot();
+        await readNewest();
+        current = true;
+        seen();
+        if (down) toFoot();
+        return;
+      }
       const r = await api.messenger(last);
       take(r.messages, r.gone);
       noteOnline(r.online);
       setAccountsOnly(r.accountsOnly === true);
-      setLoaded(true);
     } catch {
       // Asked again on the next turn.
     } finally {
@@ -206,6 +287,8 @@ export function Messenger(props: { onClose(): void }) {
   };
 
   onMount(() => {
+    seen();
+    list.scrollTop = list.scrollHeight;
     void ask();
     timer = setInterval(() => void ask(), EVERY_MS);
     document.addEventListener('visibilitychange', ask);
@@ -237,7 +320,7 @@ export function Messenger(props: { onClose(): void }) {
       </header>
       {/* Said always: the bait a link cannot carry is talk, and talk is answered here. */}
       <p class="msgr-safe">{tl('tradoor never asks for your keys, seed phrase or login. No one here is tradoor staff.')}</p>
-      <div class="msgr-list" ref={list}>
+      <div class="msgr-list" ref={list} onScroll={onScroll}>
         <Show when={loaded()} fallback={<p class="msgr-note">{tl('Loading…')}</p>}>
           <Show when={messages().length > 0} fallback={<p class="msgr-note">{tl('No messages yet. Say hello.')}</p>}>
             <For each={messages()}>
@@ -247,16 +330,21 @@ export function Messenger(props: { onClose(): void }) {
                     <span class="who" classList={{ signed: m.signed }}>
                       {m.name}
                     </span>
+                    <Show when={byDev(m)}>
+                      <i class="msgr-dev" data-tip="tradoor's developer">
+                        DEV
+                      </i>
+                    </Show>
                     <span class="at">{clock(m.at)}</span>
                     <button
                       class="msgr-report"
                       classList={{ done: reported().has(m.id) }}
                       disabled={reported().has(m.id)}
-                      aria-label={reported().has(m.id) ? 'Reported' : `Report this message from ${m.name}`}
+                      aria-label={reported().has(m.id) ? tl('Reported') : tlf('Report this message from {0}', m.name)}
                       data-tip={reported().has(m.id) ? 'Reported to the moderator' : 'Report to the moderator: spam, a scam or abuse'}
                       onClick={() => void report(m.id)}
                     >
-                      {reported().has(m.id) ? 'reported' : 'report'}
+                      {reported().has(m.id) ? tl('reported') : tl('report')}
                     </button>
                   </div>
                   <div class="msgr-text">
@@ -289,7 +377,7 @@ export function Messenger(props: { onClose(): void }) {
           rows={1}
           maxlength={MAX_CHARS * 2}
           disabled={held()}
-          placeholder={held() ? 'Only accounts with a username can write for now' : `Write as ${as() ?? 'a guest'}`}
+          placeholder={held() ? tl('Only accounts with a username can write for now') : tlf('Write as {0}', as() ?? tl('a guest'))}
           value={text()}
           onInput={(e) => {
             setText(e.currentTarget.value);
@@ -308,7 +396,7 @@ export function Messenger(props: { onClose(): void }) {
       </footer>
       <p class="msgr-hint">
         {tl('$BTC shows its live price · no links')}
-        <Show when={!as()}>{session() ? ' · choose a username in Settings to write as @name' : ' · sign in with Telegram and choose a username to write as @name'}</Show>
+        <Show when={!as()}>{tl(session() ? ' · choose a username in Settings to write as @name' : ' · sign in with Telegram and choose a username to write as @name')}</Show>
       </p>
     </section>
   );

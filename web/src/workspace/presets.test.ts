@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 import { assert, assertEquals } from 'jsr:@std/assert';
-import { defaultWorkspace, validate, type LayoutNode, type WorkspaceDoc } from './model.ts';
+import { defaultWorkspace, tabsOf, validate, type LayoutNode, type WorkspaceDoc } from './model.ts';
+import { bookSettings } from '../lib/book-settings.ts';
+import { unpack } from './desktops.ts';
+import { firstWorkspace } from './first.ts';
 import { applyLayout, LAYOUTS } from './presets.ts';
 
 const placed = (node: LayoutNode): string[] => (node.kind === 'tabs' ? node.panels : node.children.flatMap(placed));
@@ -70,4 +76,39 @@ Deno.test('dom & tape puts the book and every trade beside a one-minute chart, a
   assertEquals([of('chart').length, of('dom').length, of('tape').length], [1, 1, 1]);
   assert([...of('chart'), ...of('dom'), ...of('tape')].every((p) => p.link === 'green'), 'one link: a new ticker moves all three');
   assertEquals(doc.links.green.timeframe, '1m');
+});
+
+Deno.test('trading & order book: a chart beside the Order Book as it comes, over the positions, all on one ticker', () => {
+  const doc = defaultWorkspace();
+  applyLayout(doc, preset('trading-book'));
+  const shown = placed(doc.root).map((id) => doc.panels[id]!);
+  assert(shown.every((p) => p.link === 'green'), 'one link: a new ticker moves them all');
+  const [chart, footprint, tpo, book] = shown;
+  assert(chart?.type === 'chart' && footprint?.type === 'chart' && tpo?.type === 'chart' && book?.type === 'book');
+  assertEquals([doc.links.green.timeframe, chart.timeframe], ['1h', '1h']);
+  assertEquals([footprint.footprint, tpo.tpo], [true, '1d'], 'a footprint and TPO');
+  const tabs = tabsOf(doc.root, chart.id);
+  assertEquals([tabs?.panels, tabs?.active], [[chart.id, footprint.id, tpo.id], chart.id], 'in tabs of the chart, which shows first');
+  assertEquals([book.view, book.sets], ['advanced', {}], 'the view as it comes: one improved later improves here');
+  const s = bookSettings(book.view, book.sets);
+  assertEquals([s.unit, s.group, s.strip], ['usd', 0, 5]);
+  assertEquals(s.with.split(','), ['binance-perp@USDT', 'okx-perp@USDT', 'bybit-perp@USDT', 'hyperliquid-perp@USD', 'coinbase-spot@USD', 'binance-spot@USDT']);
+});
+
+Deno.test('a first visit opens on Trading, laid out as Trading & Order Book, with Main as Classic beside it', () => {
+  const back = validate(JSON.parse(JSON.stringify(firstWorkspace())));
+  assert(back, 'reads back');
+  assertEquals(back.desktops.map((d) => d.name), ['Trading', 'Main']);
+  const types = (d: { root?: LayoutNode; panels?: WorkspaceDoc['panels'] }) => placed(d.root!).map((id) => d.panels![id]!.type).sort();
+  const opened = unpack(back, null);
+  assertEquals(opened.active, back.desktops[0]!.id);
+  assertEquals(types(opened.doc), types(preset('trading-book').build()));
+  assertEquals(types(back.desktops[1]!), types(defaultWorkspace()));
+  const all = Object.values(back.panels).concat(Object.values(back.desktops[1]!.panels!));
+  const drawn = all.flatMap((p) => (p.type === 'chart' ? [[p.footprintMode, p.footprintMore]] : []));
+  assert(drawn.length > 1, 'charts on both desktops');
+  for (const d of drawn) assertEquals(d, ['sides', { centre: true, nakedPoc: true, nakedStacks: true }], 'a visitor’s footprints are two-sided');
+  assert(Object.values(preset('trading-advanced').build().panels!).every((p) => p.type !== 'chart' || p.footprintMode === 'bidask'), 'the menu’s layout is as it was');
+  const lists = all.filter((p) => p.type === 'watchlist');
+  assert(lists.length > 0 && lists.every((p) => p.type === 'watchlist' && !p.markets.includes('index:IHSG')), 'no IHSG in the watchlists');
 });

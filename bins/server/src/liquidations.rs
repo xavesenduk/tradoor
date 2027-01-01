@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Liquidations for a few tickers, collected on every perpetual exchange and
 //! kept for a day, so the panel's 1H to 24H totals are whole the moment it opens.
 //!
@@ -6,11 +9,12 @@
 //! None of it is on the request path: an exchange that is down only shows in the
 //! status the API reports next to the totals.
 
+use tradoor_limits::Limited;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -19,6 +23,9 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::{sleep, sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
+use tradoor_venues::feed::{LiquidationFeed, LiquidationList, Lookup, Sieve, LIQUIDATION_FEEDS};
+pub use tradoor_venues::feed::{coin_of, now_ms, Hit};
+
 use crate::api::{ApiError, ApiResult, AppState};
 
 pub const DAY_MS: i64 = 86_400_000;
@@ -26,407 +33,26 @@ pub const DAY_MS: i64 = 86_400_000;
 const WINDOWS: [(&str, i64); 4] = [("1h", 3_600_000), ("4h", 14_400_000), ("12h", 43_200_000), ("24h", DAY_MS)];
 /// Seconds between reconnects, growing while an exchange stays unreachable.
 const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
+/// How long a minute's sums stay in the database at most: closed days move to
+/// the metric files (archive.rs) within the hour, so this only bounds a stall.
+const MINUTES_KEPT_MS: i64 = 400 * DAY_MS;
+/// Steps a chart may ask the history in, and the most of them in one answer.
+const STEPS: [i64; 6] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000, DAY_MS];
+const MAX_BUCKETS: i64 = 20_000;
 /// Rows the panel's tape opens with.
 const RECENT_ROWS: i64 = 200;
+/// Pages read back at most when an exchange's list is caught up with, a hundred each on OKX.
+const LIST_PAGES: usize = 5;
+/// How far behind the last reading of a list the next one reaches: rows may come in out of order.
+const LIST_BACK_MS: i64 = 60_000;
+/// How often hits that wait for their other half are looked at (`Sieve::due`).
+const DUE: Duration = Duration::from_millis(500);
 /// Hits waiting to be written before the writer stops waiting for the second.
 const BATCH: usize = 500;
-
-pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
 
 /// A ticker as the server takes it: `BTCUSDT`, the same spelling on every exchange.
 pub fn is_ticker(s: &str) -> bool {
     (2..=30).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Hit {
-    pub venue: &'static str,
-    pub symbol: String,
-    /// Epoch milliseconds, as the exchange stamped it.
-    pub time: i64,
-    pub price: f64,
-    pub qty: f64,
-    /// A long position was closed out.
-    pub long: bool,
-}
-
-/// What an exchange's stream needs looked up before it is subscribed to:
-/// contract sizes, where a liquidation is counted in contracts, and Lighter's
-/// market numbers.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Lookup {
-    /// Coins per contract, by the exchange's symbol.
-    pub sizes: HashMap<String, f64>,
-    /// Lighter's market id by coin, and back.
-    pub markets: HashMap<String, u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Prepare {
-    Nothing,
-    OkxSizes,
-    GateSizes,
-    LighterMarkets,
-}
-
-/// An exchange's liquidation stream: where it is and how it speaks.
-#[derive(Clone, Copy)]
-pub struct Venue {
-    pub id: &'static str,
-    pub url: &'static str,
-    subscribe: fn(&[String], &Lookup) -> Vec<String>,
-    parse: fn(&str, &Lookup) -> Vec<Hit>,
-    /// An answer the exchange expects to a frame of its own — its ping.
-    reply: fn(&str) -> Option<String>,
-    /// A frame to send this often, for exchanges that close a socket nobody talks on.
-    ping: Option<(fn() -> String, Duration)>,
-    /// Reconnect when not a single frame has arrived for this long.
-    silence: Duration,
-    prepare: Prepare,
-    /// Frames arrive gzipped, as binary.
-    gzip: bool,
-}
-
-const fn venue(id: &'static str, url: &'static str, subscribe: fn(&[String], &Lookup) -> Vec<String>, parse: fn(&str, &Lookup) -> Vec<Hit>) -> Venue {
-    Venue { id, url, subscribe, parse, reply: no_reply, ping: None, silence: Duration::from_secs(600), prepare: Prepare::Nothing, gzip: false }
-}
-
-fn no_reply(_: &str) -> Option<String> {
-    None
-}
-
-const fn secs(s: u64) -> Duration {
-    Duration::from_secs(s)
-}
-
-/// Every exchange with a public feed of its liquidations — the set rsalianto
-/// follows, and Deribit and Kraken, whose trade feeds mark them. Hyperliquid
-/// publishes none. Where a feed carries every market, the hits are matched to
-/// the followed tickers by coin.
-pub const VENUES: [Venue; 11] = [
-    // Binance pings every three minutes and drops a socket after a day.
-    venue("binance-perp", "wss://fstream.binance.com/market/ws", binance_subscribe, parse_binance_venue),
-    // Bybit closes a socket that has not pinged in twenty seconds.
-    Venue { ping: Some((|| r#"{"op":"ping"}"#.into(), secs(15))), silence: secs(60), ..venue("bybit-perp", "wss://stream.bybit.com/v5/public/linear", bybit_subscribe, parse_bybit_venue) },
-    Venue { ping: Some((|| "ping".into(), secs(25))), silence: secs(90), prepare: Prepare::OkxSizes, ..venue("okx-perp", "wss://ws.okx.com/ws/v5/public", okx_subscribe, parse_okx) },
-    Venue { ping: Some((|| "ping".into(), secs(25))), silence: secs(90), ..venue("bitget-perp", "wss://ws.bitget.com/v3/ws/public", bitget_subscribe, parse_bitget) },
-    Venue { ping: Some((gate_ping, secs(18))), silence: secs(60), prepare: Prepare::GateSizes, ..venue("gate-perp", "wss://fx-ws.gateio.ws/v4/ws/usdt", gate_subscribe, parse_gate) },
-    Venue { reply: htx_reply, silence: secs(60), gzip: true, ..venue("htx-perp", "wss://api.hbdm.com/linear-swap-notification", htx_subscribe, parse_htx) },
-    venue("bitfinex-perp", "wss://api-pub.bitfinex.com/ws/2", bitfinex_subscribe, parse_bitfinex),
-    Venue { ping: Some((|| r#"{"type":"ping"}"#.into(), secs(30))), silence: secs(120), prepare: Prepare::LighterMarkets, ..venue("lighter-perp", "wss://mainnet.zklighter.elliot.ai/stream", lighter_subscribe, parse_lighter) },
-    venue("aster-perp", "wss://fstream.asterdex.com/ws", binance_subscribe, parse_aster),
-    Venue { reply: deribit_reply, silence: secs(90), ..venue("deribit-perp", "wss://www.deribit.com/ws/api/v2", deribit_subscribe, parse_deribit) },
-    Venue { silence: secs(120), ..venue("kraken-perp", "wss://futures.kraken.com/ws/v1", kraken_subscribe, parse_kraken) },
-];
-
-/// The coin a ticker trades: `BTCUSDT` is BTC.
-pub fn coin_of(ticker: &str) -> &str {
-    ["USDT", "USDC", "USD"].iter().find_map(|q| ticker.strip_suffix(q)).filter(|c| !c.is_empty()).unwrap_or(ticker)
-}
-
-fn binance_subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
-    let params: Vec<String> = tickers.iter().map(|t| format!("{}@forceOrder", t.to_lowercase())).collect();
-    vec![json!({ "method": "SUBSCRIBE", "params": params, "id": 1 }).to_string()]
-}
-
-/// One topic a frame: Bybit refuses a whole frame over one topic it does not know.
-fn bybit_subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
-    tickers.iter().map(|t| json!({ "op": "subscribe", "args": [format!("allLiquidation.{t}")] }).to_string()).collect()
-}
-
-/// OKX and Bitget send every market's liquidations on one channel.
-fn okx_subscribe(_: &[String], _: &Lookup) -> Vec<String> {
-    vec![json!({ "op": "subscribe", "args": [{ "channel": "liquidation-orders", "instType": "SWAP" }] }).to_string()]
-}
-
-fn bitget_subscribe(_: &[String], _: &Lookup) -> Vec<String> {
-    vec![json!({ "op": "subscribe", "args": [{ "instType": "usdt-futures", "topic": "liquidation" }] }).to_string()]
-}
-
-fn gate_subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
-    let contracts: Vec<String> = tickers.iter().map(|t| format!("{}_USDT", coin_of(t))).collect();
-    vec![json!({ "time": now_ms() / 1000, "channel": "futures.public_liquidates", "event": "subscribe", "payload": contracts }).to_string()]
-}
-
-/// Gate's ping carries the time; one without it is dropped, and so is the socket.
-fn gate_ping() -> String {
-    json!({ "time": now_ms() / 1000, "channel": "futures.ping" }).to_string()
-}
-
-fn htx_subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
-    tickers.iter().map(|t| json!({ "op": "sub", "topic": format!("public.{}-USDT.liquidation_orders", coin_of(t)) }).to_string()).collect()
-}
-
-/// HTX pings with `{"op":"ping","ts":…}` and closes a socket that does not answer.
-fn htx_reply(text: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    (v["op"] == "ping").then(|| json!({ "op": "pong", "ts": v["ts"] }).to_string())
-}
-
-fn bitfinex_subscribe(_: &[String], _: &Lookup) -> Vec<String> {
-    vec![json!({ "event": "subscribe", "channel": "status", "key": "liq:global" }).to_string()]
-}
-
-fn lighter_subscribe(tickers: &[String], lookup: &Lookup) -> Vec<String> {
-    tickers.iter().filter_map(|t| lookup.markets.get(coin_of(t))).map(|id| json!({ "type": "subscribe", "channel": format!("trade/{id}") }).to_string()).collect()
-}
-
-fn deribit_instruments(tickers: &[String]) -> Vec<String> {
-    tickers.iter().map(|t| coin_of(t)).filter(|c| matches!(*c, "BTC" | "ETH")).map(|c| format!("trades.{c}-PERPETUAL.100ms")).collect()
-}
-
-/// Deribit drops a socket that does not answer its heartbeat's test requests.
-fn deribit_subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
-    vec![
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "public/set_heartbeat", "params": { "interval": 30 } }).to_string(),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "public/subscribe", "params": { "channels": deribit_instruments(tickers) } }).to_string(),
-    ]
-}
-
-fn deribit_reply(text: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    (v["method"] == "heartbeat" && v["params"]["type"] == "test_request").then(|| json!({ "jsonrpc": "2.0", "id": 3, "method": "public/test", "params": {} }).to_string())
-}
-
-/// Kraken spells bitcoin XBT.
-fn kraken_product(coin: &str) -> String {
-    format!("PF_{}USD", if coin == "BTC" { "XBT" } else { coin })
-}
-
-fn kraken_subscribe(tickers: &[String], _: &Lookup) -> Vec<String> {
-    let products: Vec<String> = tickers.iter().map(|t| kraken_product(coin_of(t))).collect();
-    vec![json!({ "event": "subscribe", "feed": "trade", "product_ids": products }).to_string(), json!({ "event": "subscribe", "feed": "heartbeat" }).to_string()]
-}
-
-/// Exchanges send numbers as strings; a number is taken as well.
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64()).filter(|n: &f64| n.is_finite())
-}
-
-/// Binance's `forceOrder`: one order a message. `p` is the limit the order was
-/// pushed through the book at, a percent or more off the market; `ap` is what
-/// it filled at, and is the price kept. A forced SELL closes a long.
-pub fn parse_binance(text: &str) -> Vec<Hit> {
-    parse_force_order(text, "binance-perp")
-}
-
-fn parse_binance_venue(text: &str, _: &Lookup) -> Vec<Hit> {
-    parse_binance(text)
-}
-
-/// Aster is a Binance clone down to the stream.
-fn parse_aster(text: &str, _: &Lookup) -> Vec<Hit> {
-    parse_force_order(text, "aster-perp")
-}
-
-fn parse_force_order(text: &str, venue: &'static str) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
-    if v["e"] != "forceOrder" {
-        return Vec::new();
-    }
-    let o = &v["o"];
-    let price = num(&o["ap"]).filter(|p| *p > 0.0).or_else(|| num(&o["p"]));
-    match (o["s"].as_str(), o["T"].as_i64(), price, num(&o["q"])) {
-        (Some(symbol), Some(time), Some(price), Some(qty)) if price > 0.0 && qty > 0.0 => {
-            vec![Hit { venue, symbol: symbol.to_string(), time, price, qty, long: o["S"] == "SELL" }]
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Bybit's `allLiquidation`: a batch a message. `S` is the side of the position
-/// that was closed, so `Buy` is a long.
-fn parse_bybit_venue(text: &str, _: &Lookup) -> Vec<Hit> {
-    parse_bybit(text)
-}
-
-pub fn parse_bybit(text: &str) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
-    if !v["topic"].as_str().is_some_and(|t| t.starts_with("allLiquidation.")) {
-        return Vec::new();
-    }
-    let Some(rows) = v["data"].as_array() else { return Vec::new() };
-    rows.iter()
-        .filter_map(|l| match (l["s"].as_str(), l["T"].as_i64(), num(&l["p"]), num(&l["v"])) {
-            (Some(symbol), Some(time), Some(price), Some(qty)) if price > 0.0 && qty > 0.0 => {
-                Some(Hit { venue: "bybit-perp", symbol: symbol.to_string(), time, price, qty, long: l["S"] == "Buy" })
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn json(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or(Value::Null)
-}
-
-/// A hit, when it has a price and a size.
-fn hit(venue: &'static str, symbol: impl Into<String>, time: Option<i64>, price: Option<f64>, qty: Option<f64>, long: bool) -> Option<Hit> {
-    match (time, price, qty) {
-        (Some(time), Some(price), Some(qty)) if price > 0.0 && qty > 0.0 => Some(Hit { venue, symbol: symbol.into(), time, price, qty, long }),
-        _ => None,
-    }
-}
-
-fn int(v: &Value) -> Option<i64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_i64()).or_else(|| v.as_f64().map(|f| f as i64))
-}
-
-/// OKX's `liquidation-orders`: every swap, sizes in contracts. A `sell` closes
-/// a long; `bkPx` is the bankruptcy price. Only USDT swaps, named by coin.
-pub fn parse_okx(text: &str, lookup: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    if v["arg"]["channel"] != "liquidation-orders" {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for pair in v["data"].as_array().into_iter().flatten() {
-        let Some(inst) = pair["instId"].as_str() else { continue };
-        let (Some(coin), Some(&size)) = (inst.strip_suffix("-USDT-SWAP"), lookup.sizes.get(inst)) else { continue };
-        for d in pair["details"].as_array().into_iter().flatten() {
-            out.extend(hit("okx-perp", coin, int(&d["ts"]), num(&d["bkPx"]), num(&d["sz"]).map(|c| c * size), d["side"] == "sell"));
-        }
-    }
-    out
-}
-
-/// Bitget's `liquidation`: every USDT perpetual; `amount` is in USDT and a
-/// `buy` closes a long.
-pub fn parse_bitget(text: &str, _: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    if v["arg"]["topic"] != "liquidation" {
-        return Vec::new();
-    }
-    v["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|d| {
-            let price = num(&d["price"])?;
-            hit("bitget-perp", d["symbol"].as_str()?, int(&d["ts"]), Some(price), num(&d["amount"]).map(|usd| usd / price), d["side"] == "buy")
-        })
-        .collect()
-}
-
-/// Gate's `futures.public_liquidates`: `size` is signed contracts — negative
-/// is a forced sell, closing a long.
-pub fn parse_gate(text: &str, lookup: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    if v["channel"] != "futures.public_liquidates" || v["event"] != "update" {
-        return Vec::new();
-    }
-    let items: Vec<&Value> = match &v["result"] {
-        Value::Array(a) => a.iter().collect(),
-        one @ Value::Object(_) => vec![one],
-        _ => Vec::new(),
-    };
-    items
-        .into_iter()
-        .filter_map(|d| {
-            let contract = d["contract"].as_str()?;
-            let coin = contract.strip_suffix("_USDT")?;
-            let size = num(&d["size"])?;
-            let per = lookup.sizes.get(contract)?;
-            // `time_ms` when present; `time` is seconds on some pushes and milliseconds on others.
-            let time = int(&d["time_ms"]).or_else(|| int(&d["time"]).map(|t| if t >= 1_000_000_000_000 { t } else { t * 1000 }));
-            hit("gate-perp", coin, time, num(&d["price"]), Some(size.abs() * per), size < 0.0)
-        })
-        .collect()
-}
-
-/// HTX's liquidation notification: `amount` in coins, a `sell` closes a long.
-pub fn parse_htx(text: &str, _: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    let Some(coin) = v["topic"].as_str().and_then(|t| t.strip_prefix("public.")).and_then(|t| t.strip_suffix("-USDT.liquidation_orders")) else { return Vec::new() };
-    v["data"].as_array().into_iter().flatten().filter_map(|d| hit("htx-perp", coin, int(&d["created_at"]), num(&d["price"]), num(&d["amount"]), d["direction"] == "sell")).collect()
-}
-
-/// Bitfinex's global liquidation feed: `[chan, ["pos", id, mts, _, symbol,
-/// amount, basePrice, _, isMatch, isMarketSold, _, priceAcquired]]`, or a
-/// list of those. Only a position's first announcement counts; the snapshot
-/// sent on subscribing is older than a minute and left out. A positive amount
-/// was a long. Perpetuals are `tBTCF0:USTF0`.
-pub fn parse_bitfinex(text: &str, _: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    let Some(payload) = v.get(1) else { return Vec::new() };
-    let rows: Vec<&Value> = match payload.get(0) {
-        Some(Value::Array(_)) => payload.as_array().into_iter().flatten().collect(),
-        Some(Value::String(_)) => vec![payload],
-        _ => Vec::new(),
-    };
-    let now = now_ms();
-    rows.into_iter()
-        .filter(|a| a[0] == "pos" && !truthy(&a[8]) && !truthy(&a[10]) && !truthy(&a[11]))
-        .filter_map(|a| {
-            let coin = a[4].as_str()?.strip_prefix('t')?.strip_suffix("F0:USTF0")?;
-            let amount = num(&a[5])?;
-            let time = int(&a[2]).filter(|t| now - t < 60_000);
-            hit("bitfinex-perp", coin, time, num(&a[6]), Some(amount.abs()), amount > 0.0)
-        })
-        .collect()
-}
-
-fn truthy(v: &Value) -> bool {
-    !(v.is_null() || v == &json!(0) || v == &json!(false))
-}
-
-/// Lighter's trade channel carries `liquidation_trades` apart from the rest.
-/// The liquidated account is the taker: a position that was short before is a
-/// short closed out.
-pub fn parse_lighter(text: &str, lookup: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    if v["type"] != "update/trade" {
-        return Vec::new();
-    }
-    v["liquidation_trades"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| {
-            let id = t["market_id"].as_u64()? as u32;
-            let coin = lookup.markets.iter().find(|(_, m)| **m == id)?.0.clone();
-            // Milliseconds, or seconds on older pushes.
-            let time = int(&t["timestamp"]).map(|ts| if ts >= 1_000_000_000_000 { ts } else { ts * 1000 });
-            hit("lighter-perp", coin, time, num(&t["price"]), num(&t["size"]), num(&t["taker_position_size_before"]).is_some_and(|p| p > 0.0))
-        })
-        .collect()
-}
-
-/// Deribit marks a liquidation on the trade itself: `T` when the taker was
-/// liquidated, `M` the maker. The perpetual is inverse — `amount` is dollars.
-/// A taker selling, or a maker on the buy side of a sell, was long.
-pub fn parse_deribit(text: &str, _: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    if v["method"] != "subscription" {
-        return Vec::new();
-    }
-    v["params"]["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| {
-            let liquidated = t["liquidation"].as_str()?;
-            let coin = t["instrument_name"].as_str()?.strip_suffix("-PERPETUAL")?;
-            let price = num(&t["price"])?;
-            let sold = t["direction"] == "sell";
-            let long = if liquidated.contains('T') { sold } else { !sold };
-            hit("deribit-perp", coin, int(&t["timestamp"]), Some(price), num(&t["amount"]).map(|usd| usd / price), long)
-        })
-        .collect()
-}
-
-/// Kraken's trade feed types each trade; a `liquidation` is the forced order
-/// taking liquidity, so a `sell` closes a long. Sizes are in coins.
-pub fn parse_kraken(text: &str, _: &Lookup) -> Vec<Hit> {
-    let v = json(text);
-    if v["feed"] != "trade" || v["type"] != "liquidation" {
-        return Vec::new();
-    }
-    let Some(coin) = v["product_id"].as_str().and_then(|p| p.strip_prefix("PF_")).and_then(|p| p.strip_suffix("USD")) else { return Vec::new() };
-    let coin = if coin == "XBT" { "BTC" } else { coin };
-    hit("kraken-perp", coin, int(&v["time"]), num(&v["price"]), num(&v["qty"]), v["side"] == "sell").into_iter().collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -460,14 +86,15 @@ impl Collector {
     /// runs on the runtime for as long as the server does.
     pub fn start(pool: deadpool_postgres::Pool, tickers: Vec<String>, doh: Arc<crate::dns::Doh>) -> Arc<Self> {
         let started = now_ms();
-        let states = VENUES.iter().map(|v| VenueState { venue: v.id, state: "connecting", since: started, error: None }).collect();
+        let states = LIQUIDATION_FEEDS.iter().map(|v| v.id).chain([tradoor_venues::hyperliquid::LIQUIDATION_VENUE]).map(|venue| VenueState { venue, state: "connecting", since: started, error: None }).collect();
         let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(20)).build().ok();
         let collector = Arc::new(Self { tickers, started, states: Mutex::new(states), doh: Some(doh), http, live: broadcast::channel(1024).0, answers: Default::default() });
         let (tx, rx) = mpsc::channel(8_192);
         tokio::spawn(write(pool, rx));
-        for venue in VENUES {
+        for venue in LIQUIDATION_FEEDS {
             tokio::spawn(follow(venue, venue.url.to_string(), collector.clone(), tx.clone()));
         }
+        tokio::spawn(crate::hl_liquidations::follow(collector.clone(), tx.clone()));
         tracing::info!(tickers = ?collector.tickers, "collecting liquidations");
         collector
     }
@@ -476,7 +103,25 @@ impl Collector {
         self.states.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    fn set(&self, venue: &str, state: &'static str, error: Option<String>) {
+    /// The followed ticker a hit's symbol is, by its spelling or by its coin.
+    fn ticker(&self, symbol: &str) -> Option<&String> {
+        self.tickers.iter().find(|t| *t == symbol || coin_of(t) == symbol)
+    }
+
+    /// The client for the lookups some exchanges need.
+    pub(crate) fn http(&self) -> Option<&reqwest::Client> {
+        self.http.as_ref()
+    }
+
+    /// A socket, through the server's own name lookups where it has them.
+    pub(crate) async fn connect_ws(&self, url: &str) -> anyhow::Result<crate::dns::Socket> {
+        match &self.doh {
+            Some(doh) => doh.connect_ws(url).await,
+            None => crate::dns::connect_plain(url).await,
+        }
+    }
+
+    pub(crate) fn set(&self, venue: &str, state: &'static str, error: Option<String>) {
         let Ok(mut states) = self.states.lock() else { return };
         if let Some(s) = states.iter_mut().find(|s| s.venue == venue) {
             if s.state != state {
@@ -491,11 +136,12 @@ impl Collector {
 type Tx = mpsc::Sender<(String, Hit)>;
 
 /// Keeps one exchange connected for as long as the writer is there to take hits.
-async fn follow(venue: Venue, url: String, collector: Arc<Collector>, tx: Tx) {
+async fn follow(venue: &'static LiquidationFeed, url: String, collector: Arc<Collector>, tx: Tx) {
     let mut attempt = 0;
+    let mut sieve = Sieve::new(venue, collector.started);
     while !tx.is_closed() {
         collector.set(venue.id, "connecting", None);
-        let result = session(&venue, &url, &collector, &tx).await;
+        let result = session(venue, &url, &collector, &tx, &mut sieve).await;
         let error = match result {
             Ok(true) => {
                 attempt = 0;
@@ -513,14 +159,9 @@ async fn follow(venue: Venue, url: String, collector: Arc<Collector>, tx: Tx) {
 
 /// One connection. `Ok(true)` when the exchange ended it and it is worth
 /// reconnecting; `Ok(false)` when the writer has gone and so should we.
-async fn session(venue: &Venue, url: &str, collector: &Collector, tx: &Tx) -> anyhow::Result<bool> {
-    let connect = async {
-        match &collector.doh {
-            Some(doh) => doh.connect_ws(url).await,
-            None => Ok(tokio_tungstenite::connect_async(url).await?.0),
-        }
-    };
-    let lookup = prepare(venue.prepare, collector).await?;
+async fn session(venue: &LiquidationFeed, url: &str, collector: &Collector, tx: &Tx, sieve: &mut Sieve) -> anyhow::Result<bool> {
+    let connect = collector.connect_ws(url);
+    let lookup = prepare(venue, collector).await?;
     let mut ws = tokio::time::timeout(Duration::from_secs(15), connect).await.map_err(|_| anyhow::anyhow!("connecting timed out"))??;
     for frame in (venue.subscribe)(&collector.tickers, &lookup) {
         ws.send(Message::text(frame)).await?;
@@ -529,6 +170,12 @@ async fn session(venue: &Venue, url: &str, collector: &Collector, tx: &Tx) -> an
 
     let mut heard = Instant::now();
     let mut ping = venue.ping.map(|(_, every)| tokio::time::interval(every));
+    let mut due = venue.twice.then(|| tokio::time::interval(DUE));
+    let mut ask = venue.list.map(|list| tokio::time::interval(list.every));
+    // The list being read now, one reading at a time, and the last read whole.
+    let mut reading: Option<std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Vec<Vec<Hit>>>> + Send + '_>>> = None;
+    let (mut asked, mut read) = (0, collector.started);
+    let mut refused = false;
     loop {
         tokio::select! {
             frame = ws.next() => {
@@ -546,13 +193,42 @@ async fn session(venue: &Venue, url: &str, collector: &Collector, tx: &Tx) -> an
                 if let Some(answer) = (venue.reply)(&text) {
                     ws.send(Message::text(answer)).await?;
                 }
-                for hit in (venue.parse)(&text, &lookup) {
-                    // Spelled as asked for, or by coin where one feed carries every market.
-                    let Some(ticker) = collector.tickers.iter().find(|t| **t == hit.symbol || coin_of(t) == hit.symbol) else { continue };
-                    let _ = collector.live.send((ticker.clone(), hit.clone()));
-                    if tx.send((ticker.clone(), hit)).await.is_err() {
-                        return Ok(false);
+                // Spelled as asked for, or by coin where one feed carries every market.
+                let hits = (venue.parse)(&text, &lookup).into_iter().filter(|h| collector.ticker(&h.symbol).is_some()).collect();
+                if !pass(sieve.take(hits, now_ms()), collector, tx).await {
+                    return Ok(false);
+                }
+            }
+            () = tick(&mut due) => {
+                if !pass(sieve.due(now_ms()), collector, tx).await {
+                    return Ok(false);
+                }
+            }
+            () = tick(&mut ask), if reading.is_none() => {
+                if let (Some(list), Some(http)) = (&venue.list, &collector.http) {
+                    asked = now_ms();
+                    // Older than that counts nowhere.
+                    let from = (read - LIST_BACK_MS).max(asked - LATE_MS);
+                    reading = Some(Box::pin(listed(list, http, &collector.tickers, &lookup, from)));
+                }
+            }
+            pages = async { reading.as_mut().expect("polled only while there is one").await }, if reading.is_some() => {
+                reading = None;
+                match pages {
+                    Ok(pages) => {
+                        (read, refused) = (asked, false);
+                        for page in pages {
+                            if !pass(sieve.take(page, now_ms()), collector, tx).await {
+                                return Ok(false);
+                            }
+                        }
                     }
+                    // The stream goes on, and the next reading reaches back to the last whole one.
+                    Err(e) if !refused => {
+                        refused = true;
+                        tracing::warn!(venue = venue.id, error = %e, "liquidation list not read");
+                    }
+                    Err(_) => {}
                 }
             }
             () = tick(&mut ping) => {
@@ -567,34 +243,45 @@ async fn session(venue: &Venue, url: &str, collector: &Collector, tx: &Tx) -> an
     }
 }
 
+/// Hands hits to the live feed and the writer; false when the writer has gone.
+async fn pass(hits: Vec<Hit>, collector: &Collector, tx: &Tx) -> bool {
+    for hit in hits {
+        let Some(ticker) = collector.ticker(&hit.symbol) else { continue };
+        let _ = collector.live.send((ticker.clone(), hit.clone()));
+        if tx.send((ticker.clone(), hit)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// An exchange's own list for every followed coin, back to `from`: page by page, each
+/// starting at the last stamp of the one before, whose rows may be cut between the two.
+async fn listed(list: &LiquidationList, http: &reqwest::Client, tickers: &[String], lookup: &Lookup, from: i64) -> anyhow::Result<Vec<Vec<Hit>>> {
+    let mut out = Vec::new();
+    for ticker in tickers {
+        let mut before = None;
+        for _ in 0..LIST_PAGES {
+            let Some(url) = (list.url)(coin_of(ticker), before, lookup) else { break };
+            let answer: Value = serde_json::from_str(&http.get(url).send_limited().await?.error_for_status()?.text().await?)?;
+            let page = (list.read)(&answer, lookup);
+            let oldest = page.iter().map(|h| h.time).min().filter(|t| page.len() >= list.page && *t > from);
+            out.push(page);
+            let Some(oldest) = oldest else { break };
+            before = Some(oldest + 1);
+        }
+    }
+    Ok(out)
+}
+
 /// Contract sizes and market numbers, fetched before subscribing — fresh on
 /// every connection, so a new listing is picked up on the next reconnect.
-async fn prepare(what: Prepare, collector: &Collector) -> anyhow::Result<Lookup> {
+async fn prepare(venue: &LiquidationFeed, collector: &Collector) -> anyhow::Result<Lookup> {
     let mut lookup = Lookup::default();
-    let Some(http) = collector.http.as_ref().filter(|_| what != Prepare::Nothing) else { return Ok(lookup) };
-    let get = |url: &'static str| async move { anyhow::Ok(serde_json::from_str::<Value>(&http.get(url).send().await?.error_for_status()?.text().await?)?) };
-    match what {
-        Prepare::OkxSizes => lookup.sizes = parse_okx_sizes(&get("https://www.okx.com/api/v5/public/instruments?instType=SWAP").await?),
-        Prepare::GateSizes => lookup.sizes = parse_gate_sizes(&get("https://api.gateio.ws/api/v4/futures/usdt/contracts").await?),
-        Prepare::LighterMarkets => lookup.markets = parse_lighter_markets(&get("https://mainnet.zklighter.elliot.ai/api/v1/orderBooks").await?),
-        Prepare::Nothing => {}
-    }
+    let (Some(http), Some(prepare)) = (collector.http.as_ref(), venue.prepare) else { return Ok(lookup) };
+    let answer: Value = serde_json::from_str(&http.get(prepare.url).send_limited().await?.error_for_status()?.text().await?)?;
+    (prepare.read)(&answer, &mut lookup);
     Ok(lookup)
-}
-
-/// OKX linear swaps' `ctVal`, the coins in a contract.
-pub fn parse_okx_sizes(v: &Value) -> HashMap<String, f64> {
-    v["data"].as_array().into_iter().flatten().filter(|i| i["ctType"] == "linear").filter_map(|i| Some((i["instId"].as_str()?.to_string(), num(&i["ctVal"])?))).collect()
-}
-
-/// Gate's `quanto_multiplier`, the coins in a contract.
-pub fn parse_gate_sizes(v: &Value) -> HashMap<String, f64> {
-    v.as_array().into_iter().flatten().filter_map(|c| Some((c["name"].as_str()?.to_string(), num(&c["quanto_multiplier"])?))).collect()
-}
-
-/// Lighter's perpetual markets by coin.
-pub fn parse_lighter_markets(v: &Value) -> HashMap<String, u32> {
-    v["order_books"].as_array().into_iter().flatten().filter(|o| o["market_type"] == "perp").filter_map(|o| Some((o["symbol"].as_str()?.to_string(), o["market_id"].as_u64()? as u32))).collect()
 }
 
 async fn tick(interval: &mut Option<tokio::time::Interval>) {
@@ -628,7 +315,7 @@ async fn write(pool: deadpool_postgres::Pool, mut rx: mpsc::Receiver<(String, Hi
             },
             _ = flush.tick() => insert(&pool, &mut batch).await,
             _ = trim.tick() => {
-                if let Err(e) = trim_to_a_day(&pool).await {
+                if let Err(e) = trim_old(&pool).await {
                     tracing::error!(error = %e, "trimming liquidations");
                 }
             }
@@ -666,11 +353,69 @@ async fn insert(pool: &deadpool_postgres::Pool, batch: &mut Vec<(String, Hit)>) 
     if let Err(e) = result {
         tracing::error!(error = %e, rows = rows.len(), "writing liquidations");
     }
+    if let Err(e) = add_minutes(pool, &minutes(&rows, now_ms())).await {
+        tracing::error!(error = %e, "adding up liquidation minutes");
+    }
 }
 
-async fn trim_to_a_day(pool: &deadpool_postgres::Pool) -> Result<(), String> {
+/// A minute's liquidations of one coin, every exchange together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Minute {
+    pub long_qty: f64,
+    pub short_qty: f64,
+    pub long_usd: f64,
+    pub short_usd: f64,
+}
+
+/// How old a hit may arrive and still be added to its minute. Some exchanges send
+/// the day's earlier liquidations again on every reconnect: counted, they would
+/// be counted twice, and the first of them would date the history from hours
+/// before it was kept.
+const LATE_MS: i64 = 10 * 60_000;
+
+/// The hits summed by coin and minute, all but those that arrive late.
+pub fn minutes(rows: &[(String, Hit)], now: i64) -> Vec<((String, i64), Minute)> {
+    let mut sums: HashMap<(String, i64), Minute> = HashMap::new();
+    for (ticker, h) in rows.iter().filter(|(_, h)| now - h.time <= LATE_MS) {
+        let m = sums.entry((coin_of(ticker).to_string(), h.time - h.time.rem_euclid(60_000))).or_default();
+        if h.long {
+            m.long_qty += h.qty;
+            m.long_usd += h.qty * h.price;
+        } else {
+            m.short_qty += h.qty;
+            m.short_usd += h.qty * h.price;
+        }
+    }
+    sums.into_iter().collect()
+}
+
+async fn add_minutes(pool: &deadpool_postgres::Pool, sums: &[((String, i64), Minute)]) -> Result<(), String> {
+    if sums.is_empty() {
+        return Ok(());
+    }
     let client = pool.get().await.map_err(|e| e.to_string())?;
-    let gone = client.execute("DELETE FROM liquidation WHERE time < $1", &[&(now_ms() - DAY_MS)]).await.map_err(|e| e.to_string())?;
+    let coins: Vec<&str> = sums.iter().map(|((c, _), _)| c.as_str()).collect();
+    let times: Vec<i64> = sums.iter().map(|((_, t), _)| *t).collect();
+    let col = |f: fn(&Minute) -> f64| sums.iter().map(|(_, m)| f(m)).collect::<Vec<f64>>();
+    let (lq, sq, lu, su) = (col(|m| m.long_qty), col(|m| m.short_qty), col(|m| m.long_usd), col(|m| m.short_usd));
+    client
+        .execute(
+            "INSERT INTO liquidation_minute (coin, time, long_qty, short_qty, long_usd, short_usd)
+             SELECT * FROM UNNEST($1::text[], $2::int8[], $3::float8[], $4::float8[], $5::float8[], $6::float8[])
+             ON CONFLICT (coin, time) DO UPDATE SET long_qty = liquidation_minute.long_qty + EXCLUDED.long_qty, short_qty = liquidation_minute.short_qty + EXCLUDED.short_qty,
+                 long_usd = liquidation_minute.long_usd + EXCLUDED.long_usd, short_usd = liquidation_minute.short_usd + EXCLUDED.short_usd",
+            &[&coins, &times, &lq, &sq, &lu, &su],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn trim_old(pool: &deadpool_postgres::Pool) -> Result<(), String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let now = now_ms();
+    let gone = client.execute("DELETE FROM liquidation WHERE time < $1", &[&(now - DAY_MS)]).await.map_err(|e| e.to_string())?;
+    client.execute("DELETE FROM liquidation_minute WHERE time < $1", &[&(now - MINUTES_KEPT_MS)]).await.map_err(|e| e.to_string())?;
     if gone > 0 {
         tracing::debug!(rows = gone, "trimmed liquidations older than a day");
     }
@@ -731,6 +476,16 @@ impl Answer {
         let params = brotli::enc::BrotliEncoderParams { quality: 6, lgwin: 22, ..Default::default() };
         let _ = brotli::BrotliCompress(&mut std::io::Cursor::new(&plain), &mut brotli, &params);
         Self { at: Instant::now(), plain: plain.into(), gzip: gzip.into(), brotli: brotli.into() }
+    }
+
+    /// It as it is, not compressed.
+    pub(crate) fn plain(&self) -> &[u8] {
+        &self.plain
+    }
+
+    /// What it takes to keep, its three forms together.
+    pub(crate) fn bytes(&self) -> usize {
+        self.plain.len() + self.gzip.len() + self.brotli.len()
     }
 
     /// The best the asker takes: brotli, gzip, or as it is.
@@ -841,6 +596,112 @@ pub async fn live(State(state): State<AppState>, headers: axum::http::HeaderMap,
     Ok(([("x-accel-buffering", "no")], Sse::new(stream).keep_alive(KeepAlive::default())).into_response())
 }
 
+/// Longs and shorts closed out on one exchange, in dollars.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OnExchange {
+    venue: String,
+    long_usd: f64,
+    short_usd: f64,
+}
+
+/// The hits from `from` up to `to` added up by exchange, the largest first.
+async fn by_exchange(client: &deadpool_postgres::Object, tickers: &[&str], from: i64, to: i64) -> Result<Vec<OnExchange>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            "SELECT venue, COALESCE(SUM(usd) FILTER (WHERE long), 0), COALESCE(SUM(usd) FILTER (WHERE NOT long), 0)
+             FROM liquidation WHERE ticker = ANY($1) AND time >= $2 AND time < $3 GROUP BY venue ORDER BY SUM(usd) DESC, venue",
+            &[&tickers, &from, &to],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| OnExchange { venue: r.get(0), long_usd: r.get(1), short_usd: r.get(2) }).collect())
+}
+
+#[derive(serde::Deserialize)]
+pub struct ExchangesParams {
+    coin: String,
+    from: i64,
+    to: i64,
+}
+
+/// `GET /api/liquidation-exchanges?coin=BTC&from=…&to=…`: how much of the coin's
+/// liquidations was on each exchange. Of the last day alone: before it only their
+/// sum is kept, a minute at a time.
+pub async fn exchanges(State(state): State<AppState>, Query(p): Query<ExchangesParams>) -> ApiResult<Json<Value>> {
+    let collector = state.liquidations.as_ref().ok_or_else(|| ApiError::not_found("liquidations are not being kept on this server"))?;
+    let tickers: Vec<&str> = collector.tickers.iter().map(String::as_str).filter(|t| coin_of(t) == p.coin).collect();
+    if tickers.is_empty() {
+        return Err(ApiError::not_found("liquidations of that coin are not kept"));
+    }
+    let Some((from, to)) = crate::span::span(p.from, p.to, 60_000, 24 * 60).filter(|(from, to)| to > from && *from >= now_ms() - DAY_MS) else {
+        return Err(ApiError::bad_request("from..to must be a time within the last 24 hours"));
+    };
+    let exchanges = by_exchange(&state.pool.get().await?, &tickers, from, to).await?;
+    Ok(Json(json!({ "coin": p.coin, "from": from, "to": to, "exchanges": exchanges })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct HistoryParams {
+    coin: String,
+    step: i64,
+    from: i64,
+    to: Option<i64>,
+}
+
+/// `GET /api/liquidation-history?coin=BTC&step=3600000&from=…`: the coin's
+/// liquidations on every exchange, summed in steps, oldest first: longs and
+/// shorts closed out, in coins and in dollars. `since` is when the server began
+/// keeping them; a step since then that is missing had none.
+pub async fn history(State(state): State<AppState>, Query(p): Query<HistoryParams>) -> ApiResult<Json<Value>> {
+    let collector = state.liquidations.as_ref().ok_or_else(|| ApiError::not_found("liquidations are not being kept on this server"))?;
+    if !collector.tickers.iter().any(|t| coin_of(t) == p.coin) {
+        let kept: Vec<&str> = collector.tickers.iter().map(|t| coin_of(t)).collect();
+        return Err(ApiError::not_found(format!("liquidations are kept for {} only", kept.join(", "))));
+    }
+    if !STEPS.contains(&p.step) {
+        return Err(ApiError::bad_request("step is one of 60000, 300000, 900000, 1800000, 3600000 or 86400000 ms"));
+    }
+    let to = p.to.unwrap_or_else(now_ms);
+    let Some((from, to)) = crate::span::span(p.from, to, p.step, MAX_BUCKETS).filter(|(from, to)| to > from) else {
+        return Err(ApiError::bad_request(format!("from..to must span 1 to {MAX_BUCKETS} steps")));
+    };
+    // Closed days from the files, the rest from the database.
+    let kind: &'static crate::archive::Kind = &crate::archive::LIQUIDATIONS;
+    let client = state.pool.get().await?;
+    let mut since: Option<i64> = client.query_one("SELECT MIN(time) FROM liquidation_minute WHERE coin = $1", &[&p.coin]).await?.get(0);
+    // Before any day is closed, the files hold what came before the database's first day.
+    let closed = state.archive.closed(kind).unwrap_or_else(|| since.map_or(i64::MAX, |t| t - t.rem_euclid(DAY_MS)));
+    let mut out: Vec<(i64, Vec<f64>)> = Vec::new();
+    if from < closed {
+        let kept = state.archive.read_aside(kind, &p.coin, from, to.min(closed), p.step).await?;
+        out = crate::archive::buckets(&kept, p.step, 4, crate::archive::Fold::Sum);
+    }
+    if let Some(kept) = state.archive.since(kind, &p.coin) {
+        since = Some(since.map_or(kept, |s| s.min(kept)));
+    }
+    if to > closed {
+        let rows = client
+            .query(
+                "SELECT (time / $4) * $4 AS b, SUM(long_qty), SUM(short_qty), SUM(long_usd), SUM(short_usd)
+                 FROM liquidation_minute WHERE coin = $1 AND time >= $2 AND time < $3 GROUP BY b ORDER BY b",
+                &[&p.coin, &from.max(closed), &to, &p.step],
+            )
+            .await?;
+        out.extend(rows.iter().map(|r| (r.get::<_, i64>(0), (1..5).map(|i| r.get::<_, f64>(i)).collect())));
+    }
+    let col = |i: usize| out.iter().map(|r| r.1[i]).collect::<Vec<_>>();
+    Ok(Json(json!({
+        "coin": p.coin,
+        "step": p.step,
+        "since": since,
+        "time": out.iter().map(|r| r.0).collect::<Vec<_>>(),
+        "long": col(0),
+        "short": col(1),
+        "longUsd": col(2),
+        "shortUsd": col(3),
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,113 +730,15 @@ mod tests {
     }
 
     #[test]
-    fn binance_keeps_the_fill_price_and_a_forced_sell_is_a_long() {
-        let hits = parse_binance(FORCE_ORDER);
-        assert_eq!(hits, [Hit { venue: "binance-perp", symbol: "BTCUSDT".into(), time: 1789531695983, price: 75363.5, qty: 0.706, long: false }]);
-        let sell = FORCE_ORDER.replace(r#""S":"BUY""#, r#""S":"SELL""#);
-        assert!(parse_binance(&sell)[0].long, "a forced sell closes a long");
-        // An order not filled yet has no average price; its limit stands in.
-        let unfilled = FORCE_ORDER.replace(r#""ap":"75363.5""#, r#""ap":"0""#);
-        assert_eq!(parse_binance(&unfilled)[0].price, 76781.0);
-        assert!(parse_binance(r#"{"result":null,"id":1}"#).is_empty(), "a subscribe answer is not a hit");
-    }
-
-    #[test]
-    fn bybit_reads_a_batch_and_buy_is_a_long() {
-        let hits = parse_bybit(r#"{"topic":"allLiquidation.ETHUSDT","type":"snapshot","ts":1789532479754,"data":[{"T":1789532479393,"s":"ETHUSDT","S":"Buy","v":"8.5","p":"2401.3"},{"T":1789532479400,"s":"ETHUSDT","S":"Sell","v":"0","p":"2401.0"},{"T":1789532479500,"s":"ETHUSDT","S":"Sell","v":"1.25","p":"2400.9"}]}"#);
-        assert_eq!(hits.len(), 2, "a zero-size row is not a hit");
-        assert!(hits[0].long && !hits[1].long);
-        assert_eq!((hits[1].price, hits[1].qty, hits[1].time), (2400.9, 1.25, 1789532479500));
-        assert!(parse_bybit(r#"{"success":true,"ret_msg":"pong","op":"ping"}"#).is_empty());
-    }
-
-    #[test]
-    fn subscriptions_ask_for_every_ticker() {
-        let tickers = ["BTCUSDT".to_string(), "SOLUSDT".to_string()];
-        let none = Lookup::default();
-        assert_eq!(binance_subscribe(&tickers, &none), [r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@forceOrder","solusdt@forceOrder"]}"#]);
-        assert_eq!(bybit_subscribe(&tickers, &none).len(), 2, "one Bybit topic a frame");
-        assert!(bybit_subscribe(&tickers, &none)[1].contains("allLiquidation.SOLUSDT"));
-    }
-
-    // Captured 2026-09-23 unless marked otherwise.
-    #[test]
-    fn okx_counts_contracts_in_coins_and_names_the_coin() {
-        let text = r#"{"arg":{"channel":"liquidation-orders","instType":"SWAP"},"data":[{"details":[{"bkLoss":"0","bkPx":"0.068886","ccy":"","posSide":"long","side":"sell","sz":"22","ts":"1790139669517"}],"instFamily":"MUBARAK-USDT","instId":"MUBARAK-USDT-SWAP","instType":"SWAP","uly":"MUBARAK-USDT"}]}"#;
-        let lookup = Lookup { sizes: HashMap::from([("MUBARAK-USDT-SWAP".to_string(), 10.0)]), ..Lookup::default() };
-        assert_eq!(parse_okx(text, &lookup), [Hit { venue: "okx-perp", symbol: "MUBARAK".into(), time: 1790139669517, price: 0.068886, qty: 220.0, long: true }]);
-        assert!(parse_okx(text, &Lookup::default()).is_empty(), "no contract size, no hit");
-        let sizes = parse_okx_sizes(&serde_json::from_str(r#"{"data":[{"instId":"BTC-USDT-SWAP","ctType":"linear","ctVal":"0.01"},{"instId":"BTC-USD-SWAP","ctType":"inverse","ctVal":"100"}]}"#).unwrap());
-        assert_eq!(sizes, HashMap::from([("BTC-USDT-SWAP".to_string(), 0.01)]));
-    }
-
-    #[test]
-    fn bitget_amount_is_dollars() {
-        let hits = parse_bitget(r#"{"action":"update","arg":{"instType":"usdt-futures","topic":"liquidation"},"data":[{"symbol":"XAGUSDT","side":"buy","price":"66.04535931559","amount":"198.13607794677","ts":"1790141913473"}],"ts":1790141914550}"#, &Lookup::default());
-        assert_eq!((hits[0].symbol.as_str(), hits[0].long, hits[0].time), ("XAGUSDT", true, 1790141913473));
-        assert!((hits[0].qty * hits[0].price - 198.136).abs() < 0.001);
-        assert!(parse_bitget("pong", &Lookup::default()).is_empty());
-    }
-
-    #[test]
-    fn gate_sizes_are_signed_contracts() {
-        // Shape from Gate's documentation.
-        let lookup = Lookup { sizes: HashMap::from([("BTC_USDT".to_string(), 0.0001)]), ..Lookup::default() };
-        let hits = parse_gate(r#"{"channel":"futures.public_liquidates","event":"update","time":1790141905,"result":[{"price":86800.1,"size":-1200,"time_ms":1790141905119,"contract":"BTC_USDT"}]}"#, &lookup);
-        assert_eq!((hits[0].symbol.as_str(), hits[0].time, hits[0].price, hits[0].long), ("BTC", 1790141905119, 86800.1, true));
-        assert!((hits[0].qty - 0.12).abs() < 1e-12);
-        assert!(gate_ping().contains("futures.ping") && gate_ping().contains("time"));
-    }
-
-    #[test]
-    fn htx_answers_its_ping_and_reads_coins() {
-        assert_eq!(htx_reply(r#"{"op":"ping","ts":"1790141909985"}"#).as_deref(), Some(r#"{"op":"pong","ts":"1790141909985"}"#));
-        assert_eq!(htx_reply(r#"{"op":"notify"}"#), None);
-        // Shape from HTX's documentation.
-        let hits = parse_htx(r#"{"op":"notify","topic":"public.BTC-USDT.liquidation_orders","ts":1790141909985,"data":[{"contract_code":"BTC-USDT","symbol":"BTC","direction":"sell","offset":"close","volume":12,"amount":0.012,"trade_turnover":1041.6,"price":86800,"created_at":1790141909000}]}"#, &Lookup::default());
-        assert_eq!(hits, [Hit { venue: "htx-perp", symbol: "BTC".into(), time: 1790141909000, price: 86800.0, qty: 0.012, long: true }]);
-    }
-
-    #[test]
-    fn bitfinex_skips_the_old_snapshot_and_repeats() {
-        let old = r#"[33170,[["pos",194168355,1790140803684,null,"tARBF0:USTF0",-550,0.243825454545,null,0,1,null,null]]]"#;
-        assert!(parse_bitfinex(old, &Lookup::default()).is_empty(), "the snapshot is older than a minute");
-        let now = now_ms();
-        let fresh = format!(r#"[33170,["pos",194168356,{now},null,"tBTCF0:USTF0",0.5,86800,null,0,1,null,null]]"#);
-        let hits = parse_bitfinex(&fresh, &Lookup::default());
-        assert_eq!((hits[0].symbol.as_str(), hits[0].qty, hits[0].long), ("BTC", 0.5, true));
-        let matched = format!(r#"[33170,["pos",194168356,{now},null,"tBTCF0:USTF0",0.5,86800,null,1,1,null,86790]]"#);
-        assert!(parse_bitfinex(&matched, &Lookup::default()).is_empty(), "the follow-up once it is matched");
-        assert!(parse_bitfinex(r#"[33170,"hb"]"#, &Lookup::default()).is_empty());
-    }
-
-    #[test]
-    fn lighter_reads_the_taker_position_before() {
-        let text = r#"{"channel":"trade:1","liquidation_trades":[{"trade_id":31627652389,"type":"liquidation","market_id":1,"market_kind":"perps","size":"0.00521","price":"87249.8","usd_amount":"454.571458","is_maker_ask":true,"timestamp":1790138063949,"taker_position_size_before":"-0.00521"}],"trades":[],"type":"update/trade"}"#;
-        let lookup = Lookup { markets: HashMap::from([("BTC".to_string(), 1)]), ..Lookup::default() };
-        assert_eq!(parse_lighter(text, &lookup), [Hit { venue: "lighter-perp", symbol: "BTC".into(), time: 1790138063949, price: 87249.8, qty: 0.00521, long: false }]);
-        assert!(parse_lighter(&text.replace("update/trade", "subscribed/trade"), &lookup).is_empty(), "the snapshot on subscribing");
-        assert_eq!(lighter_subscribe(&["BTCUSDT".to_string(), "DOGEUSDT".to_string()], &lookup), [r#"{"channel":"trade/1","type":"subscribe"}"#]);
-    }
-
-    #[test]
-    fn deribit_marks_the_liquidated_side() {
-        let trade = |liq: &str, dir: &str| format!(r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"trades.BTC-PERPETUAL.100ms","data":[{{"timestamp":1790141905728,"price":86800.0,"amount":8680.0,"direction":"{dir}","instrument_name":"BTC-PERPETUAL","liquidation":"{liq}"}}]}}}}"#);
-        let taker_sold = parse_deribit(&trade("T", "sell"), &Lookup::default());
-        assert_eq!((taker_sold[0].symbol.as_str(), taker_sold[0].qty, taker_sold[0].long), ("BTC", 0.1, true));
-        assert!(!parse_deribit(&trade("M", "sell"), &Lookup::default())[0].long, "the maker bought: a short closed out");
-        let plain = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"trades.BTC-PERPETUAL.100ms","data":[{"timestamp":1790141905728,"price":86819.0,"amount":10.0,"direction":"sell","instrument_name":"BTC-PERPETUAL"}]}}"#;
-        assert!(parse_deribit(plain, &Lookup::default()).is_empty(), "an ordinary trade");
-        assert!(deribit_reply(r#"{"jsonrpc":"2.0","method":"heartbeat","params":{"type":"test_request"}}"#).is_some());
-    }
-
-    #[test]
-    fn kraken_keeps_only_liquidation_trades() {
-        let fill = r#"{"feed":"trade","product_id":"PF_XBTUSD","uid":"x","side":"sell","type":"fill","time":1790141853843,"qty":0.02,"price":86800,"seq":1}"#;
-        assert!(parse_kraken(fill, &Lookup::default()).is_empty());
-        let hits = parse_kraken(&fill.replace("\"fill\"", "\"liquidation\""), &Lookup::default());
-        assert_eq!(hits, [Hit { venue: "kraken-perp", symbol: "BTC".into(), time: 1790141853843, price: 86800.0, qty: 0.02, long: true }]);
-        assert!(parse_kraken(r#"{"feed":"trade_snapshot","product_id":"PF_SOLUSD","trades":[]}"#, &Lookup::default()).is_empty());
+    fn hits_add_up_by_coin_and_minute() {
+        let hit = |time: i64, long: bool, qty: f64| Hit { venue: "binance-perp", symbol: "BTCUSDT".into(), time, price: 100.0, qty, long };
+        let rows = vec![("BTCUSDT".to_string(), hit(60_001, true, 1.0)), ("BTCUSDC".to_string(), hit(119_999, false, 2.0)), ("BTCUSDT".to_string(), hit(120_000, true, 3.0))];
+        let mut sums = minutes(&rows, 120_000);
+        let late = minutes(&rows, 119_999 + LATE_MS);
+        assert!(late.iter().all(|(_, m)| m.long_qty != 1.0) && late.len() == 2, "the hit at 60 001 arrived late: left out");
+        sums.sort_by_key(|s| s.0 .1);
+        assert_eq!(sums[0], (("BTC".to_string(), 60_000), Minute { long_qty: 1.0, short_qty: 2.0, long_usd: 100.0, short_usd: 200.0 }));
+        assert_eq!(sums[1].1.long_qty, 3.0);
     }
 
     #[test]
@@ -1019,10 +782,102 @@ mod tests {
         assert_eq!(before[2].long_usd, 210.0, "12h");
         assert_eq!(before[3].long_usd, 210.0, "24h leaves out the day-old hit");
 
-        trim_to_a_day(&pool).await.unwrap();
+        // The same by exchange: from the start of a stretch up to its end, the largest first.
+        let on = |venue: &str, long_usd: f64, short_usd: f64| OnExchange { venue: venue.into(), long_usd, short_usd };
+        assert_eq!(by_exchange(&client, &[T], now - 12 * 3_600_000, now).await.unwrap(), [on("binance-perp", 200.0, 0.0), on("bybit-perp", 10.0, 150.0)]);
+        assert_eq!(by_exchange(&client, &[T], now - 2 * 3_600_000, now - 10 * 60_000).await.unwrap(), [on("bybit-perp", 0.0, 150.0)], "one at its end is not in it");
+        assert_eq!(by_exchange(&client, &["ZZNONEUSDT"], 0, now).await.unwrap(), []);
+
+        trim_old(&pool).await.unwrap();
         let left: i64 = client.query_one("SELECT COUNT(*) FROM liquidation WHERE ticker = $1", &[&T]).await.unwrap().get(0);
         client.execute("DELETE FROM liquidation WHERE ticker = $1", &[&T]).await.unwrap();
         assert_eq!(left, 3, "the trim removed only what is older than a day");
+
+    }
+
+    fn collector(venue: &'static str, http: Option<reqwest::Client>) -> Collector {
+        Collector {
+            tickers: vec!["BTCUSDT".into()],
+            started: now_ms() - 60_000,
+            states: Mutex::new(vec![VenueState { venue, state: "connecting", since: 0, error: None }]),
+            doh: None,
+            http,
+            live: broadcast::channel(8).0,
+            answers: Default::default(),
+        }
+    }
+
+    /// An exchange that says `frames` once subscribed to and hangs up `stay` later.
+    async fn exchange(frames: Vec<String>, stay: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            for frame in frames {
+                ws.send(Message::text(frame)).await.unwrap();
+            }
+            sleep(stay).await;
+            ws.close(None).await.unwrap();
+        });
+        url
+    }
+
+    /// HTX tells of each liquidation twice: one hit of the two, by its later stamp,
+    /// and one whose other half never came after a wait.
+    #[tokio::test]
+    async fn a_liquidation_told_twice_counts_once() {
+        let venue = LiquidationFeed { gzip: false, ..**LIQUIDATION_FEEDS.iter().find(|f| f.id == "htx-perp").unwrap() };
+        let frame = |time: i64, side: &str, amount: f64| format!(r#"{{"op":"notify","topic":"public.BTC-USDT.liquidation_orders","data":[{{"direction":"{side}","amount":{amount},"price":100.0,"created_at":{time}}}]}}"#);
+        let url = exchange(vec![frame(5_000, "sell", 1.0), frame(5_004, "buy", 1.0), frame(6_000, "buy", 2.0)], Duration::from_millis(1_800)).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(session(&venue, &url, &collector("htx-perp", None), &tx, &mut Sieve::new(&venue, 0)).await.unwrap());
+        let mut got = || rx.try_recv().ok().map(|(_, h)| (h.time, h.qty, h.long));
+        assert_eq!([got(), got(), got()], [Some((5_004, 1.0, false)), Some((6_000, 2.0, false)), None]);
+    }
+
+    /// OKX's list, read beside its stream over and over: what the stream left out
+    /// comes from it, and each is passed on once.
+    #[tokio::test]
+    async fn a_list_brings_what_the_stream_left_out() {
+        static AT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        fn read(v: &Value, _: &Lookup) -> Vec<Hit> {
+            v.as_array().into_iter().flatten().map(|t| Hit { venue: "okx-perp", symbol: "BTC".into(), time: t.as_i64().unwrap(), price: 100.0, qty: 1.0, long: true }).collect()
+        }
+        let now = now_ms();
+        let rest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        AT.set(format!("http://{}", rest.local_addr().unwrap())).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let mut socket = rest.accept().await.unwrap().0;
+                let mut head = vec![0; 4096];
+                let n = socket.read(&mut head).await.unwrap();
+                let first = String::from_utf8_lossy(&head[..n]).lines().next().unwrap().to_string();
+                // A page is two rows: the newest two, then those to the asked stamp.
+                let body = if first.contains("before") { json!([now - 2_000, now - 3_000]) } else { json!([now - 1_000, now - 2_000]) }.to_string();
+                seen.lock().unwrap().push(first);
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let list = LiquidationList { url: |coin, before, _| Some(format!("{}/{coin}{}", AT.get().unwrap(), before.map(|t| format!("?before={t}")).unwrap_or_default())), read, page: 2, every: Duration::from_millis(200) };
+        let venue = LiquidationFeed { list: Some(list), prepare: None, ..LiquidationFeed::new("okx-perp", "", |_, _| vec!["hello".into()], |text, lookup| read(&serde_json::from_str(text).unwrap(), lookup)) };
+        let url = exchange(vec![format!("[{}]", now - 2_000)], Duration::from_millis(900)).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        assert!(session(&venue, &url, &collector("okx-perp", Some(http)), &tx, &mut Sieve::new(&venue, now - 60_000)).await.unwrap());
+        let mut times = Vec::new();
+        while let Ok((ticker, hit)) = rx.try_recv() {
+            assert_eq!((ticker.as_str(), hit.qty), ("BTCUSDT", 1.0));
+            times.push(now - hit.time);
+        }
+        times.sort_unstable();
+        assert_eq!(times, [1_000, 2_000, 3_000]);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[1], format!("GET /BTC?before={} HTTP/1.1", now - 1_999), "back from the last stamp of a full page");
+        assert!(asked.len() >= 6, "read again and again: {}", asked.len());
     }
 
     /// A whole session against a stand-in exchange: it subscribes, passes on a
@@ -1043,17 +898,9 @@ mod tests {
             subscribe.to_string()
         });
 
-        let collector = Collector {
-            tickers: vec!["BTCUSDT".into()],
-            started: now_ms(),
-            states: Mutex::new(vec![VenueState { venue: "binance-perp", state: "connecting", since: 0, error: None }]),
-            doh: None,
-            http: None,
-            live: broadcast::channel(8).0,
-            answers: Default::default(),
-        };
+        let collector = collector("binance-perp", None);
         let (tx, mut rx) = mpsc::channel(8);
-        let reconnect = session(&VENUES[0], &url, &collector, &tx).await.unwrap();
+        let reconnect = session(LIQUIDATION_FEEDS[0], &url, &collector, &tx, &mut Sieve::new(LIQUIDATION_FEEDS[0], 0)).await.unwrap();
 
         assert!(reconnect, "the exchange closed it, so it is worth reconnecting");
         assert_eq!(exchange.await.unwrap(), r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@forceOrder"]}"#);

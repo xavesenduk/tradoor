@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
+/** Liquidation protection's arithmetic (trade/protect), kept apart so it is tested without a page. */
+import type { AccountState, OpenOrder, Position } from './protocol';
+
+/** Where the guard stop goes: the buffer (a fraction of the price) before liquidation, on the position's side of it. */
+export const guardPrice = (long: boolean, liq: number, buffer: number): number => (long ? liq * (1 + buffer) : liq * (1 - buffer));
+
+/** Whether a stop at `x` is still between the mark and the liquidation. */
+export const inGuardRange = (long: boolean, liq: number, mark: number, x: number): boolean => (long ? x < mark && x > liq : x > mark && x < liq);
+
+/**
+ * Where the liquidation guard goes: `buffer` short of the liquidation, but never nearer the mark than halfway to it
+ * (`tight`): 50x on a coin whose maintenance is 1% has its liquidation 1% away, and a guard 1% short of that sat at
+ * the entry, closing the trade on its first tick. Null with no room between the two.
+ */
+export function guardAt(long: boolean, liq: number, mark: number, buffer: number): { at: number; tight: boolean } | null {
+  const spot = guardPrice(long, liq, buffer);
+  const half = (mark + liq) / 2;
+  const tight = long ? half < spot : half > spot;
+  const at = Number((tight ? half : spot).toPrecision(5));
+  return inGuardRange(long, liq, mark, at) ? { at, tight } : null;
+}
+
+/** How far the mark is from liquidation, as a fraction of the mark. */
+export const distance = (mark: number, liq: number): number => (mark > 0 ? Math.abs(mark - liq) / mark : 1);
+
+/** The position's mark, from what it is up or down. */
+export const markOf = (p: Pick<Position, 'entry' | 'pnl' | 'size'>): number => p.entry + p.pnl / p.size;
+
+/**
+ * A position's liquidation price: the exchange's or, where it gives none, worked out. Isolated, from the
+ * leverage: the margin gone but the maintenance part, half the initial margin at the coin's most leverage.
+ * Cross, from the whole account: where this coin's move takes the account's value down to the maintenance
+ * its cross positions need, the others held where they are; none where that is at or past zero (a long
+ * the account covers all the way down). Null where neither can say. `most`: a coin's highest leverage, or 0.
+ */
+export function liqIn(p: Position, st: Pick<AccountState, 'value' | 'positions'> | undefined, most: (coin: string) => number): number | null {
+  if (p.liquidation) return p.liquidation;
+  if (p.cross) {
+    if (!st || !(st.value > 0) || !p.size) return null;
+    const keep = st.positions.filter((x) => x.cross && x.size !== 0).reduce((n, x) => n + (most(x.coin) > 0 ? (Math.abs(x.value) * 0.5) / most(x.coin) : 0), 0);
+    const now = p.entry + p.pnl / p.size;
+    const at = now - (st.value - keep) / p.size;
+    return at > 0 && Number.isFinite(at) ? at : null;
+  }
+  if (!(p.leverage > 0 && most(p.coin) > 0)) return null;
+  return p.entry * (p.size > 0 ? 1 - 1 / p.leverage + 0.5 / most(p.coin) : 1 + 1 / p.leverage - 0.5 / most(p.coin));
+}
+
+/** The closing stops on a coin: reduce-only, triggered, on the side that takes the position off. */
+export const stopsOf = (orders: OpenOrder[], coin: string, long: boolean): OpenOrder[] => orders.filter((o) => o.coin === coin && o.reduceOnly && o.trigger !== null && o.buy === !long);
+
+/** A stop that already protects before the guard: one between the guard and the mark. */
+export const covers = (o: Pick<OpenOrder, 'trigger'>, long: boolean, guard: number): boolean => (long ? o.trigger! >= guard : o.trigger! <= guard);
+
+/**
+ * Where an order not yet sent would be liquidated, opened alone at `entry`: isolated, when its own
+ * margin is gone but the maintenance part (half the initial margin at the coin's most leverage); cross,
+ * when the margin available behind it is gone to that part. Other positions on the account are left
+ * out, so it is an estimate. Null where there is none (a long whose margin covers the price going to 0).
+ */
+export function orderLiq(o: { entry: number; size: number; long: boolean; leverage: number; maxLeverage: number; cross: boolean; free: number }): number | null {
+  if (!(o.entry > 0 && o.size > 0 && o.leverage > 0 && o.maxLeverage > 0)) return null;
+  const worth = o.entry * o.size;
+  const maint = (worth * 0.5) / o.maxLeverage;
+  const cushion = o.cross ? Math.max(o.free, worth / o.leverage) - maint : worth / o.leverage - maint;
+  const liq = o.entry + ((o.long ? -1 : 1) * cushion) / o.size;
+  return liq > 0 ? liq : null;
+}
+
+/**
+ * A TP's or stop's ROI as its box shows it, in percent of the margin: negative where it closes at a loss.
+ * A stop in profit carries a plus, as an unsigned one typed is a loss (`roiTyped`).
+ */
+export const roiText = (tp: boolean, roi: number) => `${!tp && roi > 0 ? '+' : ''}${(roi * 100).toFixed(2)}`;
+
+/** The ROI typed in that box, as a fraction; null while it is no number yet. A stop's without a sign is a loss: 50 is −50%. */
+export function roiTyped(tp: boolean, text: string): number | null {
+  const t = text.trim().replace('−', '-');
+  const v = t ? Number(t) / 100 : NaN;
+  if (!Number.isFinite(v)) return null;
+  return !tp && !/^[+-]/.test(t) ? -v : v;
+}
+
+/**
+ * What a position makes or loses closed at `price`, after the closing fee (a fraction of what it closes),
+ * and that as a share of its margin (null without one): a TP's or an SL's estimate before it is set.
+ */
+export function exitPnl(o: { entry: number; size: number; margin: number; price: number; fee: number }): { pnl: number; roe: number | null } {
+  const pnl = (o.price - o.entry) * o.size - Math.abs(o.size) * o.price * o.fee;
+  return { pnl, roe: o.margin > 0 ? pnl / o.margin : null };
+}

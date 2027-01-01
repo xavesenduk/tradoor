@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Net taker flow: what the buyers took minus what the sellers took, minute by
 //! minute, and a word when it runs hard one way.
 //!
@@ -19,7 +22,8 @@
 //! followers was here in the last two weeks; then its streams are closed, so
 //! what the server reads stays what someone wants.
 
-use std::collections::{HashMap, VecDeque};
+use tradoor_limits::Limited;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,12 +36,13 @@ use tokio::time::{sleep, sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
-use tradoor_venues::{MarketRef, Venue};
+use tradoor_venues::{woofi, MarketRef, Venue};
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::catalog::Catalog;
 use crate::dns::Doh;
-use crate::telegram::{self, Telegram};
+use crate::notify::Notifier;
+use crate::telegram;
 use crate::trades::{self, Print};
 
 /// The markets followed, and what a minute's flow is measured against on each
@@ -45,7 +50,11 @@ use crate::trades::{self, Print};
 /// between them — a quiet minute on Binance's perpetual is a busy hour on
 /// Bitget's spot — so each threshold is about three times what a minute's flow
 /// usually comes to there, measured on the live streams.
-const MARKETS: [(&str, f64); 11] = [
+///
+/// A reader's own coins are looked for on all of them. The later ones were
+/// sized from their day's turnover against the measured ones (2026-12-09),
+/// and the smallest held to `MIN_THRESHOLD`.
+const MARKETS: [(&str, f64); 36] = [
     ("binance-spot:BTCUSDT", 1_000_000.0),
     ("binance-perp:BTCUSDT", 5_000_000.0),
     ("bybit-spot:BTCUSDT", 1_000_000.0),
@@ -57,6 +66,31 @@ const MARKETS: [(&str, f64); 11] = [
     ("hyperliquid-perp:BTCUSD", 2_000_000.0),
     ("kraken-spot:BTCUSD", 400_000.0),
     ("kraken-perp:BTCUSD", 100_000.0),
+    ("gate-spot:BTCUSDT", 200_000.0),
+    ("gate-perp:BTCUSDT", 500_000.0),
+    ("htx-spot:BTCUSDT", 50_000.0),
+    ("htx-perp:BTCUSDT", 200_000.0),
+    ("aster-perp:BTCUSDT", 50_000.0),
+    ("bingx-spot:BTCUSDT", 10_000.0),
+    ("bingx-perp:BTCUSDT", 200_000.0),
+    ("blofin-perp:BTCUSDT", 100_000.0),
+    ("bitfinex-spot:BTCUSD", 10_000.0),
+    ("bitfinex-perp:BTCUSDT", 10_000.0),
+    ("deribit-perp:BTCUSD", 200_000.0),
+    ("coinbase-spot:BTCUSD", 50_000.0),
+    ("bitstamp-spot:BTCUSD", 10_000.0),
+    ("bitunix-perp:BTCUSDT", 200_000.0),
+    ("kucoin-spot:BTCUSDT", 20_000.0),
+    ("kucoin-perp:BTCUSDT", 50_000.0),
+    ("cryptocom-spot:BTCUSD", 50_000.0),
+    ("cryptocom-perp:BTCUSD", 20_000.0),
+    ("hashkey-spot:BTCUSDT", 10_000.0),
+    ("hashkey-perp:BTCUSDT", 10_000.0),
+    ("mexc-perp:BTCUSDT", 500_000.0),
+    ("woofi-perp:BTCUSDC", 10_000.0),
+    ("nado-perp:BTCUSDT", 20_000.0),
+    ("poloniex-spot:BTCUSDT", 20_000.0),
+    ("poloniex-perp:BTCUSDT", 10_000.0),
 ];
 /// The coin always followed; `MARKETS` are its markets.
 const ALWAYS: &str = "BTC";
@@ -73,7 +107,8 @@ fn permanent(coin: &str) -> bool {
 const FOLLOW_MS: i64 = 24 * 3_600_000;
 const FOLLOW_WEEK_MS: i64 = 7 * FOLLOW_MS;
 /// Coins recorded at once besides BTC and ETH, however many readers follow
-/// each: every one is up to eleven more streams from this server's address.
+/// each: every one is a stream more from this server's address on each
+/// exchange that lists it.
 const MAX_COINS: i64 = 20;
 /// Coins one reader follows besides BTC and ETH.
 const PER_READER: i64 = 7;
@@ -91,9 +126,15 @@ const WEIGH: Duration = Duration::from_secs(5);
 /// How often minutes are written down, and the readers' settings read back.
 const FLUSH: Duration = Duration::from_secs(10);
 const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
+/// A stream that lasted this long was working, and ending is not a refusal.
+const STEADY: Duration = Duration::from_secs(60);
 const SILENCE: Duration = Duration::from_secs(90);
 const NO_TRADES: Duration = Duration::from_secs(150);
 const PING: Duration = Duration::from_secs(15);
+/// How often WOOFi's latest trades are asked for, and how many each time:
+/// its busiest minutes stay well under a hundred trades in three seconds.
+const WOOFI_EVERY: Duration = Duration::from_secs(3);
+const WOOFI_PAGE: usize = 100;
 /// Crossings kept per reader.
 const EVENTS_KEPT: i64 = 500;
 /// A threshold below this is noise, and above it is nobody's alert.
@@ -115,8 +156,8 @@ fn valid_coin(coin: &str) -> bool {
     (1..=20).contains(&coin.len()) && coin.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// Where a coin is looked for: each venue BTC is followed on, quoted as BTC is
-/// there, and as a thousand of it where a venue lists only that (`1000PEPE`).
+/// Where a coin is looked for: each venue BTC is followed on, quoted as BTC
+/// is there, and as a thousand of it where a venue lists only that (`1000PEPE`).
 fn candidates(coin: &str) -> Vec<[String; 2]> {
     MARKETS
         .iter()
@@ -143,11 +184,22 @@ fn round_size(usd: f64) -> f64 {
     power * if lead < 1.5 { 1.0 } else if lead < 3.5 { 2.0 } else if lead < 7.5 { 5.0 } else { 10.0 }
 }
 
-/// What a trade was worth. Everywhere but OKX's swaps a size is coins, and the
-/// money is price times size; there it is contracts of a hundredth of a coin,
-/// so a print of fifty is half a coin and not fifty of them.
-fn notional(venue: Venue, price: f64, qty: f64, contract: f64) -> f64 {
-    if venue == Venue::OkxPerp { price * qty * contract } else { price * qty }
+/// What a trade was worth. Mostly a size is coins, and the money is price
+/// times size. OKX's, Gate's, HTX's, BloFin's, KuCoin's, MEXC's, HashKey's and
+/// Poloniex's swaps count contracts — a
+/// hundredth of a coin on OKX, so a print of fifty is half a coin and not fifty
+/// of them — and Deribit's `BTC-PERPETUAL` and `ETH-PERPETUAL` count dollars
+/// (its USDC ones, named with an underscore, coins).
+fn notional(venue: Venue, symbol: &str, price: f64, qty: f64, contract: f64) -> f64 {
+    match venue {
+        Venue::DeribitPerp if !symbol.contains('_') => qty,
+        _ if in_contracts(venue) => price * qty * contract,
+        _ => price * qty,
+    }
+}
+
+fn in_contracts(venue: Venue) -> bool {
+    matches!(venue, Venue::OkxPerp | Venue::GatePerp | Venue::HtxPerp | Venue::BlofinPerp | Venue::KucoinPerp | Venue::MexcPerp | Venue::HashkeyPerp | Venue::PoloniexPerp)
 }
 
 /// A coin recorded besides BTC: on which markets, and whether it is one of
@@ -193,7 +245,7 @@ pub struct Flow {
     catalog: Arc<Catalog>,
     /// Reaches the exchanges past a blocked resolver, for what is not streamed.
     http: reqwest::Client,
-    telegram: Option<Arc<Telegram>>,
+    notify: Option<Arc<Notifier>>,
     /// Per market, the minute in hand. Written down every few seconds.
     live: Mutex<HashMap<String, Live>>,
     /// Minutes not yet written, as `(market, minute) -> (buy, sell, trades, price)`.
@@ -204,6 +256,8 @@ pub struct Flow {
     said: Mutex<HashMap<(String, String, bool), ()>>,
     /// The coins in one contract, where a size is counted in contracts.
     contracts: Mutex<HashMap<String, f64>>,
+    /// Held by the market reading OKX's list of contracts.
+    okx_list: tokio::sync::Mutex<()>,
     /// The coins recorded besides BTC, as last read from `flow_follow`.
     coins: Mutex<Vec<Followed>>,
     /// The stream reading each market followed, to close when it is not.
@@ -213,19 +267,20 @@ pub struct Flow {
 }
 
 impl Flow {
-    pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>) -> Arc<Self> {
+    pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, notify: Option<Arc<Notifier>>) -> Arc<Self> {
         let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(20)).build().unwrap_or_default();
         let flow = Arc::new(Self {
             pool,
             doh,
             catalog,
             http,
-            telegram,
+            notify,
             live: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             watches: Mutex::new(Vec::new()),
             said: Mutex::new(HashMap::new()),
             contracts: Mutex::new(HashMap::new()),
+            okx_list: tokio::sync::Mutex::new(()),
             coins: Mutex::new(Vec::new()),
             streams: Mutex::new(HashMap::new()),
             typical: Mutex::new(HashMap::new()),
@@ -251,6 +306,27 @@ impl Flow {
         let mut out = btc_markets();
         if let Ok(coins) = self.coins.lock() {
             out.extend(coins.iter().flat_map(|c| c.markets.iter().cloned()));
+        }
+        out
+    }
+
+    /// What each reader is weighed against: the sizes they set, and on the
+    /// rest of the same coin's markets, ones added after they set them, the
+    /// usual size, quietly, so a new exchange crosses without a visit to the gear.
+    fn weighed(&self) -> Vec<Watch> {
+        let set = self.watches.lock().map(|w| w.clone()).unwrap_or_default();
+        let mut groups = vec![btc_markets()];
+        if let Ok(coins) = self.coins.lock() {
+            groups.extend(coins.iter().map(|c| c.markets.clone()));
+        }
+        let mut out = set.clone();
+        for watch in &set {
+            let Some(group) = groups.iter().find(|g| g.contains(&watch.market)) else { continue };
+            for market in group {
+                if !out.iter().any(|w| w.owner == watch.owner && w.market == *market) {
+                    out.push(Watch { owner: watch.owner.clone(), market: market.clone(), threshold: self.default_threshold(market), notify: false });
+                }
+            }
         }
         out
     }
@@ -370,23 +446,49 @@ impl Flow {
         }
     }
 
-    /// The coins in one OKX swap contract, asked for once and kept: a size
-    /// there is contracts, and a hundredth of a coin is not a coin.
-    async fn contract_size(&self, native: &str) -> f64 {
-        if let Some(size) = self.contracts.lock().ok().and_then(|c| c.get(native).copied()) {
-            return size;
+    /// The coins in one swap contract, asked for once and kept: a size there
+    /// is contracts, and a hundredth of a coin is not a coin. None when the
+    /// exchange did not say: the market is then not read until it does.
+    async fn contract_size(&self, venue: Venue, native: &str) -> Option<f64> {
+        let key = format!("{}:{native}", venue.id());
+        if let Some(size) = self.contracts.lock().ok().and_then(|c| c.get(&key).copied()) {
+            return Some(size);
         }
-        let sizes = async {
-            let body = self.http.get("https://www.okx.com/api/v5/public/instruments?instType=SWAP").send().await.ok()?.text().await.ok()?;
-            Some(crate::liquidations::parse_okx_sizes(&serde_json::from_str::<Value>(&body).ok()?))
+        let get = |url: String| async move { serde_json::from_str::<Value>(&self.http.get(url).send_limited().await.ok()?.text().await.ok()?).ok() };
+        let size = match venue {
+            Venue::OkxPerp => {
+                // One list holds every contract, and all its markets start together: the first to ask reads it for the rest.
+                let _reading = self.okx_list.lock().await;
+                if let Some(size) = self.contracts.lock().ok().and_then(|c| c.get(&key).copied()) {
+                    return Some(size);
+                }
+                let sizes = tradoor_venues::okx::contract_sizes(&get("https://www.okx.com/api/v5/public/instruments?instType=SWAP".into()).await?);
+                if let Ok(mut held) = self.contracts.lock() {
+                    held.extend(sizes.iter().filter(|(_, s)| s.is_finite() && **s > 0.0).map(|(name, s)| (format!("{}:{name}", venue.id()), *s)));
+                }
+                sizes.get(native).copied()
+            }
+            Venue::GatePerp => contract_of(&get(format!("https://api.gateio.ws/api/v4/futures/usdt/contracts/{native}")).await?, venue),
+            Venue::HtxPerp => contract_of(&get(format!("https://api.hbdm.com/linear-swap-api/v1/swap_contract_info?contract_code={native}")).await?, venue),
+            Venue::BlofinPerp => contract_of(&get(format!("https://openapi.blofin.com/api/v1/market/instruments?instType=SWAP&instId={native}")).await?, venue),
+            // These four answer for every contract at once.
+            Venue::KucoinPerp | Venue::MexcPerp | Venue::HashkeyPerp | Venue::PoloniexPerp => {
+                let (url, read): (String, fn(&str) -> HashMap<String, f64>) = match venue {
+                    Venue::KucoinPerp => (tradoor_venues::kucoin::contracts_url(), tradoor_venues::kucoin::contract_sizes),
+                    Venue::MexcPerp => (tradoor_venues::mexc::contracts_url(), tradoor_venues::mexc::contract_sizes),
+                    Venue::HashkeyPerp => (tradoor_venues::hashkey::info_url(), tradoor_venues::hashkey::contract_sizes),
+                    _ => (tradoor_venues::poloniex::contracts_url(), tradoor_venues::poloniex::contract_sizes),
+                };
+                let body = self.http.get(url).send_limited().await.ok()?.text().await.ok()?;
+                read(&body).get(native).copied()
+            }
+            _ => Some(1.0),
         }
-        .await
-        .unwrap_or_default();
-        let size = sizes.get(native).copied().unwrap_or(1.0);
+        .filter(|s| s.is_finite() && *s > 0.0)?;
         if let Ok(mut held) = self.contracts.lock() {
-            held.extend(sizes);
+            held.insert(key, size);
         }
-        size
+        Some(size)
     }
 
     /// The flow of the last minute on each market followed, with the last price.
@@ -404,9 +506,23 @@ impl Flow {
     }
 }
 
+/// The coins in a contract, as Gate, HTX or BloFin answer for one.
+fn contract_of(body: &Value, venue: Venue) -> Option<f64> {
+    let num = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
+    match venue {
+        Venue::GatePerp => num(&body["quanto_multiplier"]),
+        Venue::HtxPerp => num(&body["data"][0]["contract_size"]),
+        Venue::BlofinPerp => num(&body["data"][0]["contractValue"]),
+        _ => None,
+    }
+}
+
 /// Keeps one exchange connected for as long as the server runs.
 async fn follow(market: String, flow: Arc<Flow>) {
     let Some(venue) = MarketRef::parse(&market).map(|m| m.venue) else { return };
+    if venue == Venue::WoofiPerp {
+        return poll_woofi(market, flow).await;
+    }
     let urls = trades::stream_urls(venue);
     if urls.is_empty() {
         return;
@@ -414,12 +530,59 @@ async fn follow(market: String, flow: Arc<Flow>) {
     let (mut attempt, mut at) = (0, 0);
     loop {
         let url = urls[at % urls.len()];
-        if let Err(e) = session(&market, venue, url, &flow).await {
+        let started = Instant::now();
+        let ended = session(&market, venue, url, &flow).await;
+        if let Err(e) = &ended {
             tracing::warn!(venue = venue.id(), url, error = %e, "flow stream lost");
+        }
+        // A socket closed soon after it opened is a refusal, however politely
+        // put: waited out like an error, so an exchange that turns us away is
+        // not asked again many times a second.
+        if ended.is_err() || started.elapsed() < STEADY {
             sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
             (attempt, at) = (attempt + 1, at + 1);
         } else {
             attempt = 0;
+        }
+    }
+}
+
+/// WOOFi's latest trades, asked for every few seconds: Orderly's socket turns
+/// away whoever has no account there. A trade is counted once, by what the
+/// answer before held; the first answer only sets where counting starts.
+async fn poll_woofi(market: String, flow: Arc<Flow>) {
+    let symbol = MarketRef::parse(&market).map(|m| m.symbol).unwrap_or_default();
+    let mut seen: Option<HashSet<(i64, u64, u64, bool)>> = None;
+    let mut attempt = 0;
+    loop {
+        let theirs = flow.catalog.native_names(Venue::WoofiPerp, std::slice::from_ref(&symbol)).await.get(&symbol).cloned();
+        let read = async {
+            let theirs = theirs.ok_or_else(|| anyhow::anyhow!("no native name for {symbol}"))?;
+            let body = flow.http.get(woofi::recent_trades_url(&theirs, WOOFI_PAGE)).send_limited().await?.error_for_status()?.text().await?;
+            anyhow::Ok(woofi::parse_recent_trades(&body)?)
+        };
+        match read.await {
+            Ok(rows) => {
+                attempt = 0;
+                let key = |t: &woofi::RecentTrade| (t.at, t.price.to_bits(), t.qty.to_bits(), t.buy);
+                let now = now_ms();
+                if let Some(before) = &seen {
+                    // Oldest first, so the minute's last price is the newest.
+                    for t in rows.iter().rev().filter(|t| !before.contains(&key(t))) {
+                        let print = Print { symbol: &symbol, price: t.price, qty: t.qty, buy: t.buy, at: t.at };
+                        flow.record(&market, &print, t.price * t.qty, now);
+                    }
+                } else {
+                    tracing::info!(venue = "woofi-perp", symbol = %symbol, "reading flow from recent trades");
+                }
+                seen = Some(rows.iter().map(key).collect());
+                sleep(WOOFI_EVERY).await;
+            }
+            Err(e) => {
+                tracing::warn!(venue = "woofi-perp", error = %e, "flow poll failed");
+                sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
+                attempt += 1;
+            }
         }
     }
 }
@@ -434,7 +597,11 @@ async fn session(market: &str, venue: Venue, url: &str, flow: &Flow) -> anyhow::
         symbol.clone()
     };
     // What one contract holds, where a size is not coins.
-    let contract = if venue == Venue::OkxPerp { flow.contract_size(&theirs).await } else { 1.0 };
+    let contract = if in_contracts(venue) {
+        flow.contract_size(venue, &theirs).await.ok_or_else(|| anyhow::anyhow!("no contract size for {theirs}"))?
+    } else {
+        1.0
+    };
 
     let connect = flow.doh.connect_ws(url);
     let mut ws = tokio::time::timeout(Duration::from_secs(15), connect).await.map_err(|_| anyhow::anyhow!("connecting timed out"))??;
@@ -444,6 +611,8 @@ async fn session(market: &str, venue: Venue, url: &str, flow: &Flow) -> anyhow::
     tracing::info!(venue = venue.id(), symbol = %theirs, contract, "reading flow");
     let (mut heard, mut traded) = (Instant::now(), Instant::now());
     let mut ping = tokio::time::interval(PING);
+    // Bitfinex names a market once, when subscribed, and numbers it after.
+    let mut channels = trades::Channels::default();
     loop {
         tokio::select! {
             frame = ws.next() => {
@@ -451,9 +620,18 @@ async fn session(market: &str, venue: Venue, url: &str, flow: &Flow) -> anyhow::
                 heard = Instant::now();
                 let text = match frame? {
                     Message::Text(text) => text.to_string(),
+                    // HTX and BingX send theirs gzipped.
+                    Message::Binary(bytes) if trades::gzipped(venue) => match tradoor_codec::partition::gunzip(&bytes) {
+                        Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
+                        Err(_) => continue,
+                    },
                     Message::Close(_) => return Ok(()),
                     _ => continue,
                 };
+                if let Some(answer) = trades::reply(venue, &text) {
+                    ws.send(Message::text(answer)).await?;
+                }
+                let text = channels.named(venue, text);
                 let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
                 // The borrowed symbols live as long as the frame does.
                 let mut prints = Vec::new();
@@ -466,7 +644,7 @@ async fn session(market: &str, venue: Venue, url: &str, flow: &Flow) -> anyhow::
                     traded = Instant::now();
                     // An exchange's clock can be a little ahead; the minute a
                     // trade lands in is ours, so the panel and the table agree.
-                    flow.record(market, print, notional(venue, print.price, print.qty, contract), now);
+                    flow.record(market, print, notional(venue, &theirs, print.price, print.qty, contract), now);
                 }
             }
             _ = ping.tick() => {
@@ -558,8 +736,7 @@ async fn weigh(flow: Arc<Flow>) {
     loop {
         sleep(WEIGH).await;
         let now = flow.now();
-        let watches = flow.watches.lock().map(|w| w.clone()).unwrap_or_default();
-        for watch in watches {
+        for watch in flow.weighed() {
             let Some((_, delta, price)) = now.iter().find(|(m, _, _)| *m == watch.market) else { continue };
             let (delta, price) = (*delta, *price);
             let buying = delta > 0.0;
@@ -602,9 +779,9 @@ async fn report(flow: &Flow, watch: &Watch, delta: f64, price: f64) -> anyhow::R
         )
         .await?;
     tracing::info!(market = %watch.market, delta, notify = watch.notify, "flow crossing");
-    if let Some(telegram) = flow.telegram.as_ref().filter(|_| watch.notify) {
+    if let Some(notify) = flow.notify.as_ref().filter(|_| watch.notify) {
         let text = |offset: i32| flow_text(&watch.market, delta, price, at, offset);
-        telegram.send_to_owner(&watch.owner, text).await;
+        notify.send_to_owner(&watch.owner, text).await;
     }
     Ok(())
 }
@@ -632,6 +809,27 @@ pub struct StateQuery {
     coin: Option<String>,
 }
 
+/// How long one reading of a coin's day sums is handed out again.
+const SUMS_FOR: Duration = Duration::from_secs(5);
+
+type DaySums = HashMap<String, [f64; 6]>;
+static SUMS: Mutex<Option<HashMap<String, (std::time::Instant, DaySums)>>> = Mutex::new(None);
+
+fn recent_sums(coin: &str) -> Option<DaySums> {
+    let kept = SUMS.lock().ok()?;
+    let (at, sums) = kept.as_ref()?.get(coin)?;
+    (at.elapsed() < SUMS_FOR).then(|| sums.clone())
+}
+
+fn keep_sums(coin: &str, sums: &DaySums) {
+    let Ok(mut kept) = SUMS.lock() else { return };
+    let kept = kept.get_or_insert_with(HashMap::new);
+    kept.retain(|_, (at, _)| at.elapsed() < SUMS_FOR);
+    if kept.len() < 1_000 {
+        kept.insert(coin.to_string(), (std::time::Instant::now(), sums.clone()));
+    }
+}
+
 /// `GET /api/flow?coin=ETH`: one coin's flow on every market it is followed on,
 /// now and over the last day, this reader's settings and the crossings they
 /// were told about there, and the coins this reader follows. A coin that is
@@ -654,20 +852,33 @@ pub async fn state(State(state): State<AppState>, headers: HeaderMap, Query(q): 
     let theirs = permanent(&asked) || mine.iter().any(|(coin, _)| *coin == asked);
     let coin = if theirs && !flow.markets_of(&asked).is_empty() { asked } else { ALWAYS.to_string() };
     let wanted = flow.markets_of(&coin);
-    let sums = client
-        .query(
-            "SELECT market,
-                    sum(buy_usd - sell_usd) FILTER (WHERE minute >= $1) AS m5,
-                    sum(buy_usd - sell_usd) FILTER (WHERE minute >= $2) AS m15,
-                    sum(buy_usd - sell_usd) FILTER (WHERE minute >= $3) AS h1,
-                    sum(buy_usd - sell_usd) FILTER (WHERE minute >= $4) AS h4,
-                    sum(buy_usd - sell_usd) FILTER (WHERE minute >= $5) AS h12,
-                    sum(buy_usd - sell_usd) AS day
-             FROM flow_minute WHERE minute >= $6 AND market = ANY($7) GROUP BY market",
-            &[&(now - 5 * 60_000), &(now - 15 * 60_000), &(now - 3_600_000), &(now - 4 * 3_600_000), &(now - 12 * 3_600_000), &(now - 24 * 3_600_000), &wanted],
-        )
-        .await?;
-    let sum = |market: &str, at: usize| sums.iter().find(|r| r.get::<_, String>(0) == market).and_then(|r| r.get::<_, Option<f64>>(at)).unwrap_or(0.0);
+    // The day's sums are everyone's: every open Flow panel asks every five
+    // seconds, and each sum reads a day of minutes on every market of the coin.
+    let sums = match recent_sums(&coin) {
+        Some(sums) => sums,
+        None => {
+            let sums = client
+                .query(
+                    "SELECT market,
+                            sum(buy_usd - sell_usd) FILTER (WHERE minute >= $1) AS m5,
+                            sum(buy_usd - sell_usd) FILTER (WHERE minute >= $2) AS m15,
+                            sum(buy_usd - sell_usd) FILTER (WHERE minute >= $3) AS h1,
+                            sum(buy_usd - sell_usd) FILTER (WHERE minute >= $4) AS h4,
+                            sum(buy_usd - sell_usd) FILTER (WHERE minute >= $5) AS h12,
+                            sum(buy_usd - sell_usd) AS day
+                     FROM flow_minute WHERE minute >= $6 AND market = ANY($7) GROUP BY market",
+                    &[&(now - 5 * 60_000), &(now - 15 * 60_000), &(now - 3_600_000), &(now - 4 * 3_600_000), &(now - 12 * 3_600_000), &(now - 24 * 3_600_000), &wanted],
+                )
+                .await?;
+            let sums: HashMap<String, [f64; 6]> = sums
+                .iter()
+                .map(|r| (r.get::<_, String>(0), [1, 2, 3, 4, 5, 6].map(|at| r.get::<_, Option<f64>>(at).unwrap_or(0.0))))
+                .collect();
+            keep_sums(&coin, &sums);
+            sums
+        }
+    };
+    let sum = |market: &str, at: usize| sums.get(market).map_or(0.0, |s| s[at - 1]);
     let watches = client.query("SELECT market, threshold_usd, notify FROM flow_watch WHERE owner = $1 AND market = ANY($2)", &[&owner, &wanted]).await?;
     let events = client
         .query(
@@ -795,31 +1006,54 @@ pub async fn unfollow_coin(State(state): State<AppState>, headers: HeaderMap, Pa
     Ok(Json(json!({ "coin": coin })))
 }
 
+/// The most minutes a chart is given to mark, the hardest of them: a small size asked for would else be all two days.
+const MOST_MARKS: i64 = 1_000;
+
 /// `GET /api/flow/minutes?market=…`: the minutes of the last two days whose
-/// flow ran harder than this reader's threshold, for the chart to mark.
+/// flow ran harder than this reader's threshold, for the chart to mark. Or than
+/// `min`, the size set on the chart itself: in dollars, or with `coins=1` in coins
+/// at the price each minute ended on.
 pub async fn minutes(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<MinutesQuery>) -> ApiResult<Json<Value>> {
     let owner = owner(&headers)?;
     let Some(flow) = state.flow.as_ref().filter(|f| f.follows(&q.market)) else {
         return Ok(Json(json!({ "market": q.market, "thresholdUsd": 0.0, "minutes": [] })));
     };
+    let own = q.min.filter(|min| min.is_finite() && *min > 0.0);
+    let coins = own.is_some() && q.coins == Some(1);
     let client = state.pool.get().await?;
-    let watch = client.query_opt("SELECT threshold_usd FROM flow_watch WHERE owner = $1 AND market = $2", &[&owner, &q.market]).await?;
-    let threshold = watch.map_or_else(|| flow.default_threshold(&q.market), |r| r.get::<_, f64>(0));
+    let threshold = match own {
+        Some(min) => min,
+        None => {
+            let watch = client.query_opt("SELECT threshold_usd FROM flow_watch WHERE owner = $1 AND market = $2", &[&owner, &q.market]).await?;
+            watch.map_or_else(|| flow.default_threshold(&q.market), |r| r.get::<_, f64>(0))
+        }
+    };
+    let minutes = hardest(&client, &q.market, threshold, coins).await?;
+    // Counted in coins, the size is none of dollars.
+    Ok(Json(json!({ "market": q.market, "thresholdUsd": (!coins).then_some(threshold), "minutes": minutes })))
+}
+
+/// The minutes kept of `market` that ran at least `least` one way, in dollars or in coins, oldest first.
+async fn hardest(client: &deadpool_postgres::Object, market: &str, least: f64, coins: bool) -> Result<Vec<Value>, tokio_postgres::Error> {
     let rows = client
         .query(
-            "SELECT minute, buy_usd - sell_usd AS delta, price FROM flow_minute
-             WHERE market = $1 AND minute >= $2 AND abs(buy_usd - sell_usd) >= $3 AND price > 0
-             ORDER BY minute",
-            &[&q.market, &(now_ms() - KEPT_MS), &threshold],
+            "SELECT * FROM (
+                 SELECT minute, buy_usd - sell_usd AS delta, price, buy_usd, sell_usd FROM flow_minute
+                 WHERE market = $1 AND minute >= $2 AND price > 0
+                   AND abs(buy_usd - sell_usd) >= $3 * CASE WHEN $4 THEN price ELSE 1 END
+                 ORDER BY abs(buy_usd - sell_usd) DESC LIMIT $5
+             ) hardest ORDER BY minute",
+            &[&market, &(now_ms() - KEPT_MS), &least, &coins, &MOST_MARKS],
         )
         .await?;
-    let minutes: Vec<Value> = rows.iter().map(|r| json!({ "at": r.get::<_, i64>(0), "deltaUsd": r.get::<_, f64>(1), "price": r.get::<_, f64>(2) })).collect();
-    Ok(Json(json!({ "market": q.market, "thresholdUsd": threshold, "minutes": minutes })))
+    Ok(rows.iter().map(|r| json!({ "at": r.get::<_, i64>(0), "deltaUsd": r.get::<_, f64>(1), "price": r.get::<_, f64>(2), "buyUsd": r.get::<_, f64>(3), "sellUsd": r.get::<_, f64>(4) })).collect())
 }
 
 #[derive(serde::Deserialize)]
 pub struct MinutesQuery {
     market: String,
+    min: Option<f64>,
+    coins: Option<u8>,
 }
 
 /// `PUT /api/flow/{market}`: what this reader wants of one market.
@@ -848,10 +1082,31 @@ pub async fn watch(State(state): State<AppState>, headers: HeaderMap, Path(marke
 mod tests {
     use super::*;
 
+    /// Against a real Postgres, where one is named (see training/scenarios.rs).
+    #[tokio::test]
+    async fn a_chart_is_given_the_minutes_past_a_size_in_dollars_or_in_coins_the_hardest_of_them() {
+        let Some(pool) = crate::training::scenarios::database().await else { return };
+        let client = pool.get().await.unwrap();
+        let (market, start) = ("test-perp:FLOWMINUTES", now_ms() - 3 * 3_600_000);
+        client.execute("DELETE FROM flow_minute WHERE market = $1", &[&market]).await.unwrap();
+        // The second sold 20,000 at 100, 200 coins; the third bought 30,000 at 300, 100 coins. One is older than is kept.
+        for (minute, buy, sell, price) in [(start, 5_000.0, 0.0, 100.0), (start + 60_000, 0.0, 20_000.0, 100.0), (start + 120_000, 31_000.0, 1_000.0, 300.0), (now_ms() - KEPT_MS - 60_000, 9e9, 0.0, 100.0)] {
+            client.execute("INSERT INTO flow_minute VALUES ($1, $2, $3, $4, 1, $5)", &[&market, &minute, &buy, &sell, &price]).await.unwrap();
+        }
+        let deltas = |list: Vec<Value>| list.iter().map(|m| m["deltaUsd"].as_f64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(deltas(hardest(&client, market, 20_000.0, false).await.unwrap()), [-20_000.0, 30_000.0], "in dollars, oldest first");
+        assert_eq!(deltas(hardest(&client, market, 100.5, true).await.unwrap()), [-20_000.0], "in coins, at each minute's price");
+        // More than a chart is given: the smallest are left out, not the oldest.
+        client.execute("INSERT INTO flow_minute SELECT $1, $2::bigint + g * 1000, 1000 + g, 0, 1, 100 FROM generate_series(1, 1200) g", &[&market, &(start + 200_000)]).await.unwrap();
+        let most = deltas(hardest(&client, market, 1.0, false).await.unwrap());
+        assert_eq!((most.len(), most[0], most.iter().map(|d| d.abs()).fold(f64::INFINITY, f64::min)), (1_000, 5_000.0, 1_204.0));
+        client.execute("DELETE FROM flow_minute WHERE market = $1", &[&market]).await.unwrap();
+    }
+
     #[test]
     fn each_market_is_measured_against_its_own_size() {
         let markets = btc_markets();
-        assert_eq!(markets.len(), 11);
+        assert_eq!(markets.len(), 36);
         assert!(markets.contains(&"binance-perp:BTCUSDT".to_string()) && markets.contains(&"hyperliquid-perp:BTCUSD".to_string()));
         assert!(markets.iter().all(|m| MarketRef::parse(m).is_some_and(|r| !trades::stream_urls(r.venue).is_empty())), "every one of them has a stream to read");
         assert!(fixed_threshold("binance-perp:BTCUSDT") > fixed_threshold("binance-spot:BTCUSDT"), "a perpetual turns over more, so it takes more to speak");
@@ -861,7 +1116,9 @@ mod tests {
     #[test]
     fn another_coin_is_looked_for_where_btc_is_followed() {
         let found = candidates("ETH");
-        assert_eq!(found.len(), MARKETS.len());
+        assert_eq!(found.len(), MARKETS.len(), "ETH on every market BTC is");
+        assert_eq!(candidates("SOL").len(), MARKETS.len(), "and a reader's own");
+        assert!(found.iter().any(|pair| pair[0] == "deribit-perp:ETHUSD") && found.iter().any(|pair| pair[0] == "coinbase-spot:ETHUSD"));
         assert_eq!(found[0], ["binance-spot:ETHUSDT".to_string(), "binance-spot:1000ETHUSDT".to_string()]);
         assert!(found.iter().any(|pair| pair[0] == "hyperliquid-perp:ETHUSD"), "quoted as BTC is there");
         assert!(found.iter().flatten().all(|m| MarketRef::parse(m).is_some()), "and every one a market the streams can read");
@@ -879,10 +1136,17 @@ mod tests {
 
     #[test]
     fn a_contract_is_not_a_coin() {
-        assert_eq!(notional(Venue::BinancePerp, 80_000.0, 0.5, 1.0), 40_000.0);
-        assert_eq!(notional(Venue::OkxPerp, 80_000.0, 50.0, 0.01), 40_000.0, "fifty contracts of a hundredth of a coin");
-        for venue in [Venue::KrakenPerp, Venue::HyperliquidPerp, Venue::BitgetPerp, Venue::KrakenSpot] {
-            assert_eq!(notional(venue, 80_000.0, 0.5, 1.0), 40_000.0, "{} counts its sizes in coins", venue.id());
+        assert_eq!(notional(Venue::BinancePerp, "BTCUSDT", 80_000.0, 0.5, 1.0), 40_000.0);
+        assert_eq!(notional(Venue::OkxPerp, "BTC-USDT-SWAP", 80_000.0, 50.0, 0.01), 40_000.0, "fifty contracts of a hundredth of a coin");
+        assert_eq!(notional(Venue::GatePerp, "BTC_USDT", 80_000.0, 5_000.0, 0.0001), 40_000.0, "Gate's contract is a ten-thousandth");
+        assert_eq!(notional(Venue::DeribitPerp, "BTC-PERPETUAL", 80_000.0, 40_000.0, 1.0), 40_000.0, "Deribit counts dollars");
+        assert_eq!(notional(Venue::DeribitPerp, "BTC_USDC-PERPETUAL", 80_000.0, 0.5, 1.0), 40_000.0, "but coins on its USDC ones");
+        assert_eq!(contract_of(&json!({"quanto_multiplier": "0.0001"}), Venue::GatePerp), Some(0.0001));
+        assert_eq!(contract_of(&json!({"data": [{"contract_size": 0.001}]}), Venue::HtxPerp), Some(0.001));
+        assert_eq!(contract_of(&json!({"data": [{"contractValue": "0.001"}]}), Venue::BlofinPerp), Some(0.001));
+        assert_eq!(notional(Venue::MexcPerp, "BTC_USDT", 80_000.0, 5_000.0, 0.0001), 40_000.0, "and MEXC's");
+        for venue in [Venue::KrakenPerp, Venue::HyperliquidPerp, Venue::BitgetPerp, Venue::KrakenSpot, Venue::BingxPerp, Venue::AsterPerp, Venue::BitfinexPerp, Venue::CoinbaseSpot, Venue::CryptocomPerp, Venue::WoofiPerp, Venue::NadoPerp] {
+            assert_eq!(notional(venue, "BTCUSDT", 80_000.0, 0.5, 1.0), 40_000.0, "{} counts its sizes in coins", venue.id());
         }
     }
 
@@ -896,12 +1160,13 @@ mod tests {
             catalog: Arc::new(crate::catalog::Catalog::new("https://api.binance.com".into(), &doh).unwrap()),
             http: reqwest::Client::new(),
             doh,
-            telegram: None,
+            notify: None,
             live: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             watches: Mutex::new(Vec::new()),
             said: Mutex::new(HashMap::new()),
             contracts: Mutex::new(HashMap::new()),
+            okx_list: tokio::sync::Mutex::new(()),
             coins: Mutex::new(Vec::new()),
             streams: Mutex::new(HashMap::new()),
             typical: Mutex::new(HashMap::new()),

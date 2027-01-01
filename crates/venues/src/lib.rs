@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! tradoor-venues — what each exchange's public API looks like.
 //!
 //! URLs and parsers only. The server binaries do the fetching, and keeping the
@@ -7,21 +10,36 @@
 
 pub mod aster;
 pub mod binance;
+pub mod bingx;
 pub mod bitfinex;
 pub mod bitget;
+pub mod bithumb;
 pub mod bitstamp;
+pub mod bitunix;
+pub mod blofin;
 pub mod bybit;
 pub mod catalog;
 pub mod coinbase;
+pub mod cryptocom;
 pub mod deribit;
+pub mod feed;
 pub mod gate;
+pub mod hashkey;
 pub mod htx;
 pub mod hyperliquid;
 pub mod kline;
 pub mod kraken;
+pub mod kucoin;
 pub mod lighter;
 pub mod market;
+pub mod mexc;
+pub mod nado;
 pub mod okx;
+pub mod poloniex;
+pub mod screener;
+pub mod source;
+pub mod upbit;
+pub mod woofi;
 
 pub use catalog::Product;
 pub use kline::OwnedKline;

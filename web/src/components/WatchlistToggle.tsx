@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The chart's own way into the watchlist: add the market it shows, or take it
  * out again, without going to the Watchlist panel.
@@ -7,6 +10,7 @@ import { toast } from '../lib/toasts';
 import { insertMarket } from '../lib/watchlist';
 import type { WatchlistPanelState } from '../workspace/model';
 import { doc, patchPanel } from '../workspace/store';
+import { tl } from '../lib/i18n';
 
 export function WatchlistToggle(props: { market: string }) {
   const lists = () => Object.values(doc.panels).filter((p): p is WatchlistPanelState => p.type === 'watchlist');
@@ -33,7 +37,7 @@ export function WatchlistToggle(props: { market: string }) {
       class="tb wl-toggle"
       classList={{ in: listed() }}
       aria-pressed={listed()}
-      aria-label={listed() ? 'In your watchlist' : 'Add to your watchlist'}
+      aria-label={listed() ? tl('In your watchlist') : tl('Add to your watchlist')}
       data-tip={listed() ? 'In your watchlist — click to remove it' : 'Add this market to your watchlist'}
       onClick={toggle}
     >

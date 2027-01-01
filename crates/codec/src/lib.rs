@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! tradoor-codec — how candle history is stored.
 //!
 //! One file per market, per base interval (1m, 1h, 1d), per closed calendar
@@ -8,12 +11,17 @@
 //! the built-in `DecompressionStream`. See docs/format.md for the byte layout.
 #![forbid(unsafe_code)]
 
+pub mod closes;
 pub mod decimal;
+pub mod footprint;
+pub mod heat;
 #[cfg(feature = "manifest")]
 pub mod manifest;
 pub mod partition;
 pub mod period;
+pub mod series;
 pub mod varint;
 
 pub use partition::{summarize, CodecError, RawCandle, Summary, TickCandles};
 pub use period::{max_tier, Period, Tier};
+pub use series::Series;

@@ -1,55 +1,69 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The current UTC day of a market, live: its daily candle from the exchange's
- * stream. What the watchlist and the values panel read change and volume from,
- * as TradingView does — since 00:00 UTC, not over a rolling 24 hours.
+ * stream. What the watchlist and the values panel read change and volume from:
+ * since 00:00 UTC, not over a rolling 24 hours.
  */
 import { createStore, unwrap } from 'solid-js/store';
 import { StreamHub, type StreamListener } from '../engine/streams';
-import { parseMarket } from './markets';
+import type { Day } from './day';
+import { parseMarket, ratioLegs } from './markets';
 import { nativeOf } from './native';
 import { readPref, writePref } from './prefs';
 
-export interface Day {
-  openTime: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-}
+export type { Day };
 
 /** Tickers are few and slow, so the page keeps its own sockets off the engine thread. */
 const hub = new StreamHub();
 
 const DAY_MS = 86_400_000;
 const SAVE_KEY = 'days';
-/** Days saved this recently are shown on loading; after longer their close says too little. */
-const SAVED_MS = 10 * 60_000;
-/** Trades come in bursts: a market's figures are redrawn this often at most. */
-const TRADE_MS = 250;
+/** Saved days older than this are dropped: their close is no longer worth a glance. */
+const KEPT_MS = 7 * DAY_MS;
+/** Trades come in bursts: a market's figures are redrawn this often at most. Each redraw
+ *  costs the page a style, a layout and a paint; a list of busy markets on a wild day
+ *  added up to a hundred a second at 250. */
+const TRADE_MS = 500;
 
 function saved(): Record<string, Day> {
   try {
-    const { at, days: kept } = JSON.parse(readPref(SAVE_KEY) ?? '{}') as { at?: number; days?: Record<string, Day> };
+    const { days: kept } = JSON.parse(readPref(SAVE_KEY) ?? '{}') as { days?: Record<string, Day> };
     const now = Date.now();
-    if (!kept || !(now - at! < SAVED_MS)) return {};
-    return Object.fromEntries(Object.entries(kept).filter(([, d]) => now - d.openTime < DAY_MS));
+    return kept ? Object.fromEntries(Object.entries(kept).filter(([, d]) => now - d.openTime < KEPT_MS)) : {};
   } catch {
     return {};
   }
 }
 
 /**
- * The last day seen for each market, kept for the page. A panel that mounts
- * afresh — a tab switched away from and back — reads these rather than showing
- * dashes until the next trade, which on a quiet market is a long wait.
+ * The last day seen for each market, kept for the page and the visit after it.
+ * A panel that mounts afresh — a tab switched back to, the page reloaded — reads
+ * these rather than showing dashes until the exchange's stream says something,
+ * which on a quiet market is a long wait.
  */
 const [days, setDays] = createStore<Record<string, Day>>(saved());
+/** Markets whose day a stream has updated on this page; the others' are a visit's before. */
+const streamed = new Set<string>();
 
 // Kept for the reload that follows: the figures are there before any socket is.
 for (const type of ['pagehide', 'visibilitychange']) addEventListener(type, () => writePref(SAVE_KEY, JSON.stringify({ at: Date.now(), days: unwrap(days) })));
 
-export const dayOf = (market: string): Day | undefined => days[market];
+/** A day a stream has just told of. */
+export function record(market: string, day: Day) {
+  streamed.add(market);
+  setDays(market, day);
+}
+
+/** Today's candle as last seen, here or on the visit before. */
+export const dayOf = (market: string): Day | undefined => {
+  const d = days[market];
+  return d && Date.now() - d.openTime < DAY_MS ? d : undefined;
+};
+
+/** The last price seen, today's or not, and whether it came from a stream on this page rather than a visit before. */
+export const lastOf = (market: string): { close: number; live: boolean } | undefined => (days[market] ? { close: days[market]!.close, live: streamed.has(market) } : undefined);
 
 /**
  * Calls `onDay` with each update of today's candle; returns the unsubscribe.
@@ -57,18 +71,31 @@ export const dayOf = (market: string): Day | undefined => days[market];
  * lags them. Binance's comes about once a second, at times five seconds late.
  */
 export function watchDay(market: string, onDay: (day: Day) => void, trades = false): () => void {
+  const legs = ratioLegs(market);
+  if (legs) {
+    // Its own small chunk, fetched only when a ratio is listed.
+    let off = () => {};
+    let live = true;
+    void import('./day-ratio').then((m) => {
+      if (live) off = m.watchRatio(market, legs, onDay, trades);
+    }, () => {});
+    return () => {
+      live = false;
+      off();
+    };
+  }
   const ref = parseMarket(market);
   if (!ref) return () => {};
   const offs: (() => void)[] = [];
   let live = true;
   let latest = 0;
-  let day: Day | undefined = days[market];
+  let day: Day | undefined = dayOf(market);
   let tradeId = -1;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const show = () => {
     clearTimeout(timer);
     timer = undefined;
-    setDays(market, day!);
+    record(market, day!);
     onDay(day!);
   };
   const listener: StreamListener = {

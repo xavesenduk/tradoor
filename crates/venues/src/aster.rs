@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Aster spot and perpetuals: Binance's API down to the shapes, on its own hosts
 //! and with spot under `/api/v1`. `binance::parse_products` reads its lists.
 
@@ -17,6 +20,53 @@ pub fn tickers_url(venue: Venue) -> String {
     match venue.kind() {
         Kind::Spot => format!("{SPOT_REST}/api/v1/ticker/24hr"),
         Kind::Perp => format!("{PERP_REST}/fapi/v1/ticker/24hr"),
+    }
+}
+
+
+// ---------------------------------------------------------------- trades
+
+pub use trades::TRADES;
+
+/// Its public trade stream (see feed): addresses, frames, and the trade read from one.
+mod trades {
+    use serde_json::Value;
+
+    use crate::binance::trades_as_binance as binance;
+    use crate::feed::{no_reply, Print, TradeFeed};
+    use crate::Venue;
+
+    /// Binance's stream, except that nothing is pushed for a quiet market, so the
+    /// subscriptions are asked for to show the socket is up.
+    pub const TRADES: TradeFeed = TradeFeed { urls, subscribe: binance::subscribe, ping, reply: no_reply, gzipped: false, most_symbols: usize::MAX, read };
+
+    fn urls(venue: Venue) -> &'static [&'static str] {
+        if venue == Venue::AsterPerp { &["wss://fstream.asterdex.com/ws"] } else { &["wss://sstream.asterdex.com/ws"] }
+    }
+
+    fn ping(_: Venue) -> Option<String> {
+        Some("{\"method\":\"LIST_SUBSCRIPTIONS\",\"id\":0}".to_string())
+    }
+
+    fn read<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>) {
+        binance::read(venue, frame, into)
+    }
+}
+
+// ---------------------------------------------------------- liquidations
+
+pub use liquidations::LIQUIDATIONS;
+
+/// Its public liquidation stream (see feed). Asked for as Binance is.
+mod liquidations {
+    use crate::binance::liquidations::{force_order, subscribe};
+    use crate::feed::{Hit, Lookup, LiquidationFeed};
+
+    pub const LIQUIDATIONS: LiquidationFeed = LiquidationFeed::new("aster-perp", "wss://fstream.asterdex.com/ws", subscribe, parse);
+
+    /// Aster is a Binance clone down to the stream.
+    fn parse(text: &str, _: &Lookup) -> Vec<Hit> {
+        force_order(text, "aster-perp")
     }
 }
 
@@ -40,4 +90,22 @@ mod tests {
         assert_eq!(parse_products(Venue::AsterSpot, spot, None).unwrap()[0].market, "aster-spot:BTCUSDT");
         assert!(exchange_info_url(Venue::AsterSpot).contains("/api/v1/") && tickers_url(Venue::AsterPerp).contains("/fapi/v1/"));
     }
+}
+
+
+// ---------------------------------------------------------------- candles
+
+/// Bars one candle request returns at most: Binance's rows, Binance's limits.
+pub fn max_candles(venue: Venue) -> u32 {
+    if venue == Venue::AsterPerp { 1500 } else { 1000 }
+}
+
+/// The bars of `symbol` opening in `[from, to]`.
+pub fn klines_url(venue: Venue, symbol: &str, interval: tradoor_core::Interval, from: i64, to: i64, limit: u32) -> Option<String> {
+    use tradoor_core::Interval as I;
+    if !matches!(interval, I::M1 | I::M5 | I::M15 | I::M30 | I::H1 | I::H4 | I::D1) {
+        return None;
+    }
+    let base = if venue == Venue::AsterPerp { "https://fapi.asterdex.com/fapi/v1" } else { "https://sapi.asterdex.com/api/v1" };
+    Some(format!("{base}/klines?symbol={symbol}&interval={}&startTime={from}&endTime={to}&limit={limit}", interval.as_str()))
 }

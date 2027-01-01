@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! tradoor-wasm — what the browser worker calls.
 //!
 //! Numbers cross the boundary as typed arrays and plain values, never as JSON:
@@ -11,9 +14,9 @@ mod text;
 
 use js_sys::{Array, Object};
 use tradoor_codec::TickCandles;
-use tradoor_core::chart::{engine_series, profile_overlay, profile_spec_for};
+use tradoor_core::chart::{prior_profile, profile_spec_for};
 use tradoor_core::indicators::profile::ProfileBasis;
-use tradoor_core::indicators::{rsi, stoch_rsi};
+use tradoor_core::indicators::{ema, rsi, stoch_rsi};
 use tradoor_core::live::{Kline, LiveBar, LiveFeed};
 use tradoor_core::studies::STUDIES;
 use tradoor_core::timeframe::fold;
@@ -24,13 +27,20 @@ use wasm_bindgen::prelude::*;
 
 use crate::js::{candles, columns, get, obj, opt, set, with_taker};
 
+#[wasm_bindgen]
+extern "C" {
+    /// What makes a drawing's lines of its points (web/src/engine/figures.ts), or nothing while its file is on its way.
+    #[wasm_bindgen(js_name = tradoorFigure)]
+    fn figure(kind: u32, numbers: &[f64]) -> Vec<f64>;
+}
+
 #[wasm_bindgen(start)]
 pub fn start() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&JsValue::from_str(&format!("tradoor engine panic: {info}")))));
 }
 
 fn timeframe(tf: &str) -> Result<ChartTimeframe, JsValue> {
-    ChartTimeframe::parse(tf).ok_or_else(|| JsValue::from_str(&format!("unknown timeframe: {tf}")))
+    ChartTimeframe::parse(tf).ok_or_else(|| JsValue::from_str("unknown timeframe"))
 }
 
 /// A drawing's style: a flat object of strings (numbers and booleans are read too).
@@ -54,8 +64,14 @@ pub struct ChartEngine {
     chart: Chart,
     gl: gl::Surface,
     text: text::TextLayer,
-    /// The liquidation feed, on a 2D canvas over the other two.
-    feed: text::TextLayer,
+    /// What moves over the chart, on a 2D canvas over the other two: the crosshair, the scales and the countdown, then the liquidation feed.
+    over: text::TextLayer,
+    /// No hit of the feed was on it as last drawn: with none to show either, it is left as it is.
+    feed_blank: bool,
+    /// The chart's words are on their canvas, too many for the layer over it.
+    words_apart: bool,
+    /// When a frame was last asked for.
+    asked: i64,
     /// The size it is shown at, to go back to after drawing a picture larger.
     size: (f32, f32, f32),
 }
@@ -65,14 +81,18 @@ impl ChartEngine {
     #[wasm_bindgen(constructor)]
     /// `flat` draws shapes with the 2D canvas even where WebGL2 is there — the
     /// path older iPhones take, forced so it can be looked at anywhere.
-    pub fn new(gl_canvas: web_sys::OffscreenCanvas, text_canvas: web_sys::OffscreenCanvas, feed_canvas: web_sys::OffscreenCanvas, tf: &str, flat: bool) -> Result<ChartEngine, JsValue> {
+    pub fn new(gl_canvas: web_sys::OffscreenCanvas, text_canvas: web_sys::OffscreenCanvas, over_canvas: web_sys::OffscreenCanvas, tf: &str, flat: bool) -> Result<ChartEngine, JsValue> {
         let mut chart = Chart::new(timeframe(tf)?);
-        let text = text::TextLayer::new(text_canvas)?;
-        let feed = text::TextLayer::new(feed_canvas)?;
+        chart.set_made(figure);
+        // Both alike: the chart's words are on the one or the other.
+        let mut text = text::TextLayer::new(text_canvas)?;
+        let mut over = text::TextLayer::new(over_canvas)?;
+        text.centre();
+        over.centre();
         chart.set_char_width(text.char_width(chart.theme().font_px));
         let gl = if flat { gl::Surface::Flat(gl::Flat::new(gl_canvas)?) } else { gl::Surface::new(gl_canvas)? };
         chart.set_smooth_lines(matches!(gl, gl::Surface::Gpu(_)));
-        Ok(Self { chart, gl, text, feed, size: (0.0, 0.0, 1.0) })
+        Ok(Self { chart, gl, text, over, size: (0.0, 0.0, 1.0), feed_blank: false, words_apart: false, asked: 0 })
     }
 
     /// The shapes' GPU context is back after the browser took it away: made
@@ -96,25 +116,26 @@ impl ChartEngine {
     /// Draw the chart as it stands into `canvas` at `scale` the pixels, for a
     /// picture to keep. The 2D renderer draws it: a still costs nothing to draw
     /// slowly, and its pixels can be read back where a GPU canvas in a worker
-    /// cannot be counted on to hold them. `mark`: the tradoor mark in it, as a
-    /// picture passed on carries; a page of tradoor's own showing it leaves it out.
-    pub fn draw_into(&mut self, shapes: web_sys::OffscreenCanvas, labels: web_sys::OffscreenCanvas, scale: f32, now: f64, mark: bool) -> Result<(), JsValue> {
+    /// cannot be counted on to hold them. The owl is the page's to add
+    /// (lib/capture-title).
+    pub fn draw_into(&mut self, shapes: web_sys::OffscreenCanvas, labels: web_sys::OffscreenCanvas, scale: f32, now: f64) -> Result<(), JsValue> {
         let (width, height, dpr) = self.size;
         let mut surface = gl::Surface::Flat(gl::Flat::new(shapes)?);
         let mut text = text::TextLayer::new(labels)?;
         let smooth = matches!(self.gl, gl::Surface::Gpu(_));
         self.chart.set_smooth_lines(false);
-        // A picture carries the mark in it, as it stands still.
-        self.chart.set_page_mark(!mark);
         self.chart.resize(width, height, dpr * scale);
         self.chart.touch();
-        let frame = self.chart.render(now as i64);
+        // In the layers it has on screen: a label's box over what the chart says under it.
+        let frame = self.chart.render_base(now as i64);
         surface.draw(frame);
-        text.draw(frame);
-        text.draw_layer(self.chart.render_feed(now as i64), false);
+        text.centre();
+        let own = text.draw(frame, false, false);
+        self.chart.render_over(now as i64);
+        text.draw_layer((!own).then(|| self.chart.frame()), self.chart.over(), false);
+        text.draw_layer(None, self.chart.render_feed(now as i64), false);
         // Back to the size and the renderer it is shown at.
         self.chart.set_smooth_lines(smooth);
-        self.chart.set_page_mark(true);
         self.chart.resize(width, height, dpr);
         self.chart.touch();
         Ok(())
@@ -123,6 +144,10 @@ impl ChartEngine {
     pub fn set_timeframe(&mut self, tf: &str) -> Result<(), JsValue> {
         self.chart.set_timeframe(timeframe(tf)?);
         Ok(())
+    }
+
+    pub fn set_countdown(&mut self, on: bool) {
+        self.chart.set_countdown(on);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,9 +162,9 @@ impl ChartEngine {
         self.chart.set_days(candles(time, open, high, low, close, &volume));
     }
 
-    /// A formula's lines, fills and marks from the formula module, a bar each of the chart's closed bars.
-    pub fn set_formula(&mut self, id: &str, label: &str, meta: &str, values: &[f64]) {
-        self.chart.set_formula(id, label, meta, values);
+    /// A formula's lines, fills and marks from the formula module, a bar each of the chart's closed bars, and with `live` the forming one.
+    pub fn set_formula(&mut self, id: &str, label: &str, meta: &str, values: &[f64], live: bool) {
+        self.chart.set_formula(id, label, meta, values, live);
     }
 
     /// The formulas still on the chart, comma-separated ids: the rest are let go.
@@ -169,7 +194,7 @@ impl ChartEngine {
     /// Exchange `index`'s mark, drawn on the feed rows of hits from there.
     pub fn set_mark(&mut self, index: u8, box_size: f32, spec: &str) {
         self.text.set_mark(index, box_size, spec);
-        self.feed.set_mark(index, box_size, spec);
+        self.over.set_mark(index, box_size, spec);
         self.chart.touch();
     }
 
@@ -179,6 +204,11 @@ impl ChartEngine {
 
     pub fn set_studies(&mut self, raw: &str) {
         self.chart.set_studies(raw);
+    }
+
+    /// The liquidation levels study's ladder from the server: dollars a row, `step` apart from `low`.
+    pub fn set_liq_levels(&mut self, low: f64, step: f64, long: &[f64], short: &[f64]) {
+        self.chart.set_liq_levels(tradoor_render::chart::LiqLadder { low, step, long: long.to_vec(), short: short.to_vec() });
     }
 
     /// Summed open interest from the server: candles of one step, oldest first.
@@ -195,7 +225,7 @@ impl ChartEngine {
         self.chart.set_hidden(raw);
     }
 
-    /// TPO options as `key=value;key=value`, named as MMT names them.
+    /// TPO options as `key=value;key=value`, named as the TPO settings name them.
     pub fn set_tpo_settings(&mut self, raw: &str) {
         self.chart.set_tpo_settings(raw);
     }
@@ -216,13 +246,28 @@ impl ChartEngine {
         self.chart.set_tpo(raw);
     }
 
-    pub fn set_log_scale(&mut self, log: bool) {
-        self.chart.set_log_scale(log);
+    /// 1: logarithmic, 2: upside down, 4: at the left edge, 8: in per cent, 16: indexed to 100, 32: fitted to
+    /// the bars alone, 64: locked to their width.
+    pub fn set_scale(&mut self, flags: u8) {
+        self.chart.set_scale_ways(flags & 8 != 0, flags & 16 != 0, flags & 32 != 0, flags & 64 != 0);
+        self.chart.set_log_scale(flags & 1 != 0);
+        self.chart.set_invert_scale(flags & 2 != 0);
+        self.chart.set_axis_left(flags & 4 != 0);
+    }
+
+    /// The best bid and ask now, NaN for none.
+    pub fn set_quote(&mut self, bid: f64, ask: f64) {
+        self.chart.set_quote(bid, ask);
     }
 
     /// Negative clears the override.
     pub fn set_price_decimals(&mut self, decimals: i32) {
         self.chart.set_price_decimals(usize::try_from(decimals).ok());
+    }
+
+    /// Prices counted in billions, written `1.75T` and `761.80B`: the market-cap indices.
+    pub fn set_price_billions(&mut self, billions: bool) {
+        self.chart.set_price_billions(billions);
     }
 
     pub fn set_pane_weights(&mut self, raw: &str) {
@@ -239,6 +284,9 @@ impl ChartEngine {
         // Bold text is wider: the layout's character width is measured again either way.
         if ok && (key == "fontPx" || key == "fontBold") {
             self.text.bold = self.chart.theme().font_bold;
+            self.over.bold = self.text.bold;
+            self.text.centre();
+            self.over.centre();
             let width = self.text.char_width(self.chart.theme().font_px);
             self.chart.set_char_width(width);
         }
@@ -282,6 +330,16 @@ impl ChartEngine {
         self.chart.set_selected((!id.is_nan()).then_some(id as i64));
     }
 
+    /// Shows an indicator picked, by its id; none with an empty one.
+    pub fn set_picked(&mut self, id: String) {
+        self.chart.set_picked(id);
+    }
+
+    /// The indicator a click there picks; empty with none.
+    pub fn pick_at(&self, x: f32, y: f32) -> String {
+        self.chart.pick_at(self.chart.chart_x(x), y).to_string()
+    }
+
     /// An empty string selects the pointer; `style` is what the new drawing will get.
     pub fn set_tool(&mut self, tool: &str, tool_style: &JsValue) {
         let s = if tool_style.is_object() { style(tool_style) } else { DrawingStyle::default() };
@@ -314,8 +372,30 @@ impl ChartEngine {
         self.chart.reset_view();
     }
 
-    pub fn set_auto_scale(&mut self) {
-        self.chart.set_auto_scale();
+    pub fn bar_spacing(&self) -> f64 {
+        self.chart.bar_spacing()
+    }
+
+    pub fn set_view(&mut self, spacing: f64, right: f64) {
+        self.chart.set_view(spacing, right);
+    }
+
+    /// NaN: none, a double-click opens the usual way.
+    pub fn set_view_default(&mut self, spacing: f64, right: f64) {
+        self.chart.set_view_default(Some((spacing, right)));
+    }
+
+    /// Zooms in on a box of the page's, its top left corner and the one across; with NaN, back from the last one.
+    pub fn zoom_box(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        if x0.is_nan() {
+            self.chart.zoom_back();
+        } else {
+            self.chart.zoom_box((self.chart.chart_x(x0), y0), (self.chart.chart_x(x1), y1));
+        }
+    }
+
+    pub fn set_auto_scale(&mut self, on: bool) {
+        self.chart.set_auto_scale(on);
     }
 
     /// NaN shows every bar.
@@ -329,19 +409,19 @@ impl ChartEngine {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) {
-        self.chart.pointer_move(x, y);
+        self.chart.pointer_move(self.chart.chart_x(x), y);
     }
 
     pub fn pointer_down(&mut self, x: f32, y: f32, button: u16) {
-        self.chart.pointer_down(x, y, button);
+        self.chart.pointer_down(self.chart.chart_x(x), y, button);
     }
 
     pub fn pointer_up(&mut self, x: f32, y: f32) {
-        self.chart.pointer_up(x, y);
+        self.chart.pointer_up(self.chart.chart_x(x), y);
     }
 
     pub fn pointer_hold(&mut self, x: f32, y: f32) {
-        self.chart.pointer_hold(x, y);
+        self.chart.pointer_hold(self.chart.chart_x(x), y);
     }
 
     pub fn pointer_leave(&mut self) {
@@ -373,6 +453,10 @@ impl ChartEngine {
         self.chart.set_replay(on);
     }
 
+    pub fn set_apart(&mut self, on: bool) {
+        self.chart.set_apart(on);
+    }
+
     pub fn bar_time_at(&self, x: f32) -> Option<f64> {
         self.chart.bar_time_at(x).map(|t| t as f64)
     }
@@ -390,15 +474,26 @@ impl ChartEngine {
     }
 
     pub fn double_click(&mut self, x: f32, y: f32) {
-        self.chart.double_click(x, y);
+        self.chart.double_click(self.chart.chart_x(x), y);
     }
 
-    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        self.chart.wheel(x, y, dx, dy)
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, pin: bool) -> bool {
+        self.chart.wheel(self.chart.chart_x(x), y, dx, dy, pin)
     }
 
     pub fn key(&mut self, key: &str) -> bool {
         self.chart.key(key)
+    }
+
+    /// The price at a height on the chart's main pane: where a line dragged from the page lands.
+    /// With an `x` (left out, it comes as NaN), the crosshair's there: where the magnet holds it, if it does.
+    pub fn price_at(&self, y: f32, #[wasm_bindgen(unchecked_optional_param_type = "number")] x: f32) -> f64 {
+        self.chart.held_at(self.chart.chart_x(x), y).unwrap_or_else(|| self.chart.price_at_y(y))
+    }
+
+    /// The reader's drawing under a right-click, -1 when none.
+    pub fn drawing_menu_at(&self, x: f32, y: f32) -> f64 {
+        self.chart.drawing_menu_at(self.chart.chart_x(x), y).map_or(-1.0, |id| id as f64)
     }
 
     pub fn cursor(&self) -> String {
@@ -413,21 +508,45 @@ impl ChartEngine {
         self.chart.precision() as u32
     }
 
-    /// Draw what changed since the last frame: the chart, the liquidation feed
-    /// over it, or both. Returns whether the chart was drawn.
-    pub fn draw(&mut self, now: f64) -> bool {
+    /// Draw what changed since the last frame: the chart, or only what moves over it.
+    /// Returns 2 for the chart, 1 for the crosshair or the countdown alone, else 0.
+    pub fn draw(&mut self, now: f64) -> u8 {
         let now = now as i64;
+        // Frames stop while the page is away or the computer asleep, and a browser may have let the pictures go.
+        if now - self.asked > 1000 {
+            self.chart.touch();
+        }
+        self.asked = now;
         let chart = self.chart.needs_render(now);
         if chart {
-            let frame = self.chart.render(now);
+            self.chart.render_base(now);
+            let frame = self.chart.frame();
             self.gl.draw(frame);
-            self.text.draw(frame);
+            // Room before the first bar is where the tree stands.
+            self.words_apart = self.text.draw(frame, self.chart.visible_from() < 0.0, self.chart.has_stickers());
         }
-        // Over a chart drawn anew, whose panes may have moved, or as a hit moves.
-        if chart || self.chart.needs_feed(now) {
-            self.feed.draw_layer(self.chart.render_feed(now), true);
+        // Over a chart drawn anew, whose panes may have moved, too.
+        let over = chart || self.chart.needs_over(now);
+        if over {
+            self.chart.render_over(now);
         }
-        chart
+        if over || self.chart.needs_feed(now) {
+            let blank = {
+                let feed = self.chart.render_feed(now);
+                feed.vertex_count() == 0 && feed.texts.is_empty() && feed.icons.is_empty()
+            };
+            let under = (!self.words_apart).then(|| self.chart.frame());
+            if over {
+                self.over.draw_layer(under, self.chart.over(), true);
+                if !blank {
+                    self.over.draw_layer(None, self.chart.feed(), false);
+                }
+            } else if !(blank && self.feed_blank) {
+                self.over.draw_feed(under, self.chart.over(), self.chart.feed());
+            }
+            self.feed_blank = blank;
+        }
+        u8::from(chart) + u8::from(over)
     }
 
     pub fn take_events(&mut self) -> Array {
@@ -460,6 +579,11 @@ impl ChartEngine {
                         let list: Array = points.iter().map(|p| JsValue::from(js::point(p.time, p.price))).collect();
                         set(&o, "points", list);
                     }
+                    Event::DrawingSized { id, size } => {
+                        set(&o, "type", "drawingSized");
+                        set(&o, "id", id as f64);
+                        set(&o, "size", f64::from(size));
+                    }
                     Event::EditRequested(id) => {
                         set(&o, "type", "editRequested");
                         set(&o, "id", id as f64);
@@ -469,6 +593,7 @@ impl ChartEngine {
                         set(&o, "type", "needHistory");
                         set(&o, "before", before as f64);
                     }
+                    Event::Newest => set(&o, "type", "newest"),
                     Event::PaneWeightsChanged(value) => {
                         set(&o, "type", "paneWeights");
                         set(&o, "value", value);
@@ -511,16 +636,19 @@ impl ChartEngine {
                 let c = obj();
                 set(&c, "y", f64::from(y));
                 set(&c, "price", price);
+                set(&c, "lineY", f64::from(l.cross.0));
+                set(&c, "linePrice", l.cross.1);
                 set(&o, "cursor", c);
             }
             None => set(&o, "cursor", JsValue::NULL),
         }
         set(&o, "axisX", f64::from(l.axis_x));
         let panes = Array::new();
-        for (group, top) in l.panes {
+        for (group, top, over) in l.panes {
             let p = obj();
             set(&p, "group", group);
             set(&p, "top", f64::from(top));
+            set(&p, "over", over);
             panes.push(&p);
         }
         set(&o, "panes", panes);
@@ -533,6 +661,15 @@ impl ChartEngine {
                 set(&o, "alert", a);
             }
             None => set(&o, "alert", JsValue::NULL),
+        }
+        match l.live {
+            Some((id, y)) => {
+                let a = obj();
+                set(&a, "id", id as f64);
+                set(&a, "y", f64::from(y));
+                set(&o, "live", a);
+            }
+            None => set(&o, "live", JsValue::NULL),
         }
         match l.flow {
             Some((index, x, y)) => {
@@ -594,23 +731,18 @@ impl ChartEngine {
         o.into()
     }
 
-    /// The page draws the mark over this chart; a capture still paints its own.
-    pub fn set_page_mark(&mut self, on: bool) {
-        self.chart.set_page_mark(on);
-    }
-
     /// The market's active price alerts, as `[id, price, id, price, …]`.
     /// `[id, price, rgba, dash, width, …]`: see `alert_lines`.
     pub fn set_alerts(&mut self, flat: &[f64]) {
         self.chart.set_alerts(alert_lines(flat));
     }
 
-    /// Minutes whose taker flow ran hard, as `[at, price, usd, …]`, oldest first.
+    /// Minutes whose taker flow ran hard, as `[at, price, net, radius, …]`, the hardest first.
     pub fn set_flow(&mut self, flat: &[f64]) {
         let marks = flat
-            .chunks_exact(3)
+            .chunks_exact(4)
             .filter(|c| c[1].is_finite() && c[1] > 0.0 && c[2].is_finite())
-            .map(|c| tradoor_render::chart::FlowMark { at: c[0] as i64, price: c[1], usd: c[2] })
+            .map(|c| tradoor_render::chart::FlowMark { at: c[0] as i64, price: c[1], net: c[2], r: c[3] as f32 })
             .collect();
         self.chart.set_flow(marks);
     }
@@ -714,34 +846,14 @@ pub fn fold_candles(tf: &str, time: &[f64], open: &[f64], high: &[f64], low: &[f
     Ok(columns(&fold(&with_taker(candles(time, open, high, low, close, volume), buy), timeframe(tf)?, now as i64)))
 }
 
-#[wasm_bindgen]
-pub fn timeframes() -> Array {
-    ChartTimeframe::ALL
-        .iter()
-        .map(|tf| {
-            let o = obj();
-            set(&o, "value", tf.as_str());
-            set(&o, "label", tf.label());
-            set(&o, "group", match tf.source().interval {
-                Interval::M1 | Interval::M5 | Interval::M15 | Interval::M30 => 0,
-                Interval::H1 | Interval::H2 | Interval::H4 | Interval::H6 | Interval::H12 => 1,
-                Interval::D1 => 2,
-                Interval::W1 => 3,
-                Interval::Mo1 => 4,
-            });
-            JsValue::from(o)
-        })
-        .collect()
-}
-
 /// Where a timeframe's bars come from: `{interval, group, base, live, barMs, baseMs}`.
 #[wasm_bindgen]
-pub fn timeframe_info(tf: &str) -> Result<Object, JsValue> {
-    let tf = timeframe(tf)?;
+pub fn timeframe_info(name: &str) -> Result<Object, JsValue> {
+    let tf = timeframe(name)?;
     let source = tf.source();
     let approx = |i: Interval| i.ms().unwrap_or(30 * tradoor_core::time::DAY) as f64;
     let o = obj();
-    set(&o, "timeframe", tf.as_str());
+    set(&o, "timeframe", name);
     set(&o, "interval", source.interval.as_str());
     set(&o, "group", source.group);
     set(&o, "base", tf.history_base().as_str());
@@ -828,7 +940,7 @@ pub fn profile_spec(tf: &str) -> Result<JsValue, JsValue> {
         None => JsValue::NULL,
         Some(spec) => {
             let o = obj();
-            set(&o, "session", spec.session.as_str());
+            set(&o, "session", spec.session.source().interval.as_str());
             set(&o, "from", spec.from.as_str());
             o.into()
         }
@@ -858,38 +970,30 @@ pub fn indicator_values(
     let tf = timeframe(tf)?;
     let bars = candles(time, open, high, low, close, volume);
     let Some(last) = bars.last() else { return Ok(JsValue::NULL) };
-    let engine = engine_series(&bars);
     let closes: Vec<Option<f64>> = bars.iter().map(|c| Some(c.close)).collect();
     let (r, s) = (rsi(&closes, 14), stoch_rsi(&closes, 14, 14, 3, 3));
     let at = |v: &[Option<f64>]| opt(v.last().copied().flatten());
     let o = obj();
     set(&o, "time", last.open_time as f64);
     set(&o, "close", last.close);
-    set(&o, "ema12", at(&engine.ema12));
-    set(&o, "ema25", at(&engine.ema25));
-    set(&o, "ema200", at(&engine.ema200));
+    for (key, length) in [("ema12", 12), ("ema25", 25), ("ema200", 200)] {
+        set(&o, key, at(&ema(&closes, length)));
+    }
     set(&o, "rsi14", at(&r));
     set(&o, "stochK", at(&s.k));
     set(&o, "stochD", at(&s.d));
-    let profile = match profile_spec_for(tf) {
-        None => JsValue::NULL,
-        Some(spec) => {
-            let basis = if basis == "tpo" { ProfileBasis::Tpo } else { ProfileBasis::Volume };
-            let source = candles(src_time, src_open, src_high, src_low, src_close, src_volume);
-            let overlay = profile_overlay(&bars, &source, spec, basis);
+    if let Some(spec) = profile_spec_for(tf) {
+        let basis = if basis == "tpo" { ProfileBasis::Tpo } else { ProfileBasis::Volume };
+        let source = candles(src_time, src_open, src_high, src_low, src_close, src_volume);
+        if let Some(found) = prior_profile(last.open_time, &source, spec, basis) {
             let p = obj();
-            set(&p, "session", spec.session.as_str());
-            set(&p, "from", spec.from.as_str());
-            set(&p, "basis", basis.as_str());
-            set(&p, "vah", at(&overlay.vah));
-            set(&p, "val", at(&overlay.val));
-            set(&p, "poc", at(&overlay.poc));
-            set(&p, "covered", overlay.covered as u32);
-            set(&p, "total", bars.len() as u32);
-            p.into()
+            set(&p, "session", spec.session.source().interval.as_str());
+            set(&p, "vah", found.vah);
+            set(&p, "val", found.val);
+            set(&p, "poc", found.poc);
+            set(&o, "profile", p);
         }
-    };
-    set(&o, "profile", profile);
+    }
     Ok(o.into())
 }
 

@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** Messages between the page and the engine worker. */
 import type { SocketState } from './streams';
-import type { AlertStyle } from '../lib/api';
+import type { ViewKind } from '../lib/chart-view';
 
 export type LiveStatus = 'off' | SocketState;
 
@@ -14,13 +17,16 @@ export interface Legend {
   /** Formatted value per study line, keyed `studyId:lineKey`. */
   values: Record<string, string>;
   /** The pointer over the price pane, and the price there. */
-  cursor: { y: number; price: number } | null;
+  /** The pointer over the price pane and the price there; and the crosshair's level line, which the magnet may hold elsewhere. */
+  cursor: { y: number; price: number; lineY: number; linePrice: number } | null;
   /** Where the price axis starts, in CSS pixels from the chart's left. */
   axisX: number;
   /** Where the bar under the pointer stands, in the same pixels. */
   barX: number | null;
   /** The alert line under the pointer. */
   alert: { id: number; y: number } | null;
+  /** An order system line under the pointer (a page-drawn, draggable one), and its y. */
+  live?: { id: number; y: number } | null;
   /** The flow mark under the pointer: which one, and where it sits. */
   flow: { index: number; x: number; y: number } | null;
   /** The footprint row under the pointer, as the screen groups it: its bar, the
@@ -31,7 +37,7 @@ export interface Legend {
   /** Where the page draws the tradoor mark over the price pane, and in what inks; null where it has no room. */
   mark: { x: number; y: number; accent: string; bear: string } | null;
   /** Each pane below the price pane, by its group, and the y of its top: where its own legend stands. */
-  panes: { group: string; top: number }[];
+  panes: { group: string; top: number; over: boolean }[];
 }
 
 /** A TPO profile under the pointer: when it runs, its neighbours' starts, how it
@@ -84,6 +90,8 @@ export interface StudyDefinition {
   short: string;
   group: string;
   params: StudyParam[];
+  /** A script that asks to stand behind the candles, with `behind()`. */
+  behind?: boolean;
 }
 
 export interface DrawingPoint {
@@ -107,20 +115,32 @@ export type ChartEvent =
   | { type: 'selection'; id: number | null }
   | { type: 'delete'; id: number }
   | { type: 'drawingChanged'; id: number; points: DrawingPoint[] }
+  /** A table, an emoji or a picture pulled to another width on screen. */
+  | { type: 'drawingSized'; id: number; size: number }
+  /** A canvas over the chart's own is asked for, for what stands on a layer of its own (stickers.ts): `layer` hands it over. */
+  | { type: 'layer' }
   | { type: 'editRequested'; id: number }
   | { type: 'toolFinished' }
   | { type: 'needHistory'; before: number }
+  /** A chart far back in its history asked for its newest bars. */
+  | { type: 'newest' }
   | { type: 'paneWeights'; value: string }
+  /** The zoom and right offset settled on, `spacing,right`, for the panel to keep. */
+  | { type: 'view'; kind: ViewKind; value: string }
   | { type: 'footprintTable'; value: number }
+  /** Scrolled near the oldest footprint bar held, which opens at `before`: older ones are wanted. */
+  | { type: 'footprintOlder'; before: number }
   | { type: 'autoScale'; value: boolean }
-  | { type: 'alertMoved'; id: number; price: number };
+  | { type: 'alertMoved'; id: number; price: number }
+  /** Liquidations the page is to read and pass back: exchanges besides Binance and Bybit, for a coin the server does not follow. */
+  | { type: 'liquidationsDirect'; markets: string[] };
 
 export interface ChartStatus {
   loading: boolean;
   error: string | null;
   bars: number;
   /** Stored partitions, or the exchange's REST API for a market nobody archived. */
-  source: 'archive' | 'exchange' | 'ratio' | null;
+  source: 'archive' | 'exchange' | 'ratio' | 'trades' | 'bars' | null;
   live: LiveStatus;
   /** Through the tradoor server, because this network blocks the exchange. */
   relayed: boolean;
@@ -131,15 +151,12 @@ export interface ChartStatus {
   timeframe?: string;
 }
 
+/** The profile of the session before the newest bar's. */
 export interface ProfileLevels {
   session: string;
-  from: string;
-  basis: string;
-  vah: number | null;
-  val: number | null;
-  poc: number | null;
-  covered: number;
-  total: number;
+  vah: number;
+  val: number;
+  poc: number;
 }
 
 export interface IndicatorValues {
@@ -151,7 +168,8 @@ export interface IndicatorValues {
   rsi14: number | null;
   stochK: number | null;
   stochD: number | null;
-  profile: ProfileLevels | null;
+  /** None where the timeframe has no session over it, or the bars do not reach back to it. */
+  profile?: ProfileLevels;
   precision: number;
 }
 
@@ -196,8 +214,20 @@ export interface FormulaInput {
 
 /** A formula checked (crates/frost-script): what it offers and draws, or its first mistake, by line and column. */
 export type FormulaDescription =
-  | { ok: true; ownPane: boolean; inputs: FormulaInput[]; plots: { kind: string; color: number | null; title: string }[]; marks: string[]; draws: boolean; strategy: boolean }
+  | { ok: true; ownPane: boolean; behind: boolean; inputs: FormulaInput[]; plots: { kind: string; color: number | null; title: string }[]; marks: string[]; draws: boolean; strategy: boolean }
   | { ok: false; line: number; col: number; message: string };
+
+/** What of a strategy is drawn on the chart: its trades' arrows, their words, the lines from entry to exit, and its own plots. */
+export interface ChartParts {
+  arrows: boolean;
+  side: boolean;
+  price: boolean;
+  pnl: boolean;
+  lines: boolean;
+  plots: boolean;
+  /** The dark backing behind their words. */
+  back: boolean;
+}
 
 /** A strategy backtested over a chart's bars (crates/frost-script strategy), as lib/backtest-live runs it. */
 export interface StrategyRun {
@@ -209,6 +239,7 @@ export interface StrategyRun {
   settings: number[];
   /** Its trades drawn on the chart. */
   draw: boolean;
+  parts: ChartParts;
   /** A perpetual's funding paid while a position is held. */
   funding: boolean;
   /** A bar that reached both a stop and a target read from the lower timeframe's bars inside it. */
@@ -234,6 +265,8 @@ export interface ChartBars {
   low: Float64Array;
   close: Float64Array;
   volume: Float64Array;
+  /** What market buyers took; -1 where the exchange does not say, and none at all for a market that never does. */
+  buy?: Float64Array;
 }
 
 /** Numbers a trade is written as in `BacktestResult.trades`: see TRADE_FIELDS in lib/backtest. */
@@ -277,6 +310,12 @@ export interface Calls {
   formulaDescribe: { args: { source: string }; result: FormulaDescription };
   studyCatalog: { args: Record<string, never>; result: StudyDefinition[] };
   key: { args: { id: string; key: string }; result: boolean };
+  /** The reader's drawing under a right-click, null when none. */
+  drawingAt: { args: { id: string; x: number; y: number }; result: number | null };
+  /** The indicator a click there picks; empty with none, or where a drawing or an alert is the one. */
+  studyAt: { args: { id: string; x: number; y: number }; result: string };
+  /** The price at a height on a chart's main pane, null when it has none; with an `x`, the crosshair's there, magnet and all. */
+  priceAt: { args: { id: string; y: number; x?: number }; result: number | null };
   /** `profile: false` skips the session profile; `bars` caps the history read (1,500 by default). */
   values: { args: { market: string; timeframe: string; basis: ProfileBasis; profile?: boolean; bars?: number }; result: IndicatorValues | null };
   /** The last `days` closed UTC days. */
@@ -284,13 +323,14 @@ export interface Calls {
   /** A picture of one chart as it stands, `wide` pixels across at most. */
   /** The chart drawn again `wide` across, and how many of its pixels make one of the page's. */
   /** `mark: false` leaves the tradoor mark out: for a page of tradoor's own, where it would only repeat. */
-  capture: { args: { id: string; wide: number; mark?: boolean }; result: { picture: ImageBitmap; px: number } };
+  capture: { args: { id: string; wide: number }; result: { picture: ImageBitmap; px: number } };
   /** Fetch a market's history before a chart asks for it. */
   prefetch: { args: { market: string; timeframe: string }; result: null };
   /** Each bar's lower-timeframe bars, for a backtest to read which of its high and low came first; null where not read. */
   lowerBars: { args: { market: string; interval: string; barMs: number; times: number[] }; result: ({ time: Float64Array; open: Float64Array; high: Float64Array; low: Float64Array; close: Float64Array } | null)[] };
   /** Another market's closed bars at a timeframe, `bars` of them at most: the strategy tester's markets tab. */
-  marketBars: { args: { market: string; timeframe: string; bars: number }; result: Omit<ChartBars, 'market' | 'timeframe'> };
+  /** `all`: every bar there is, however far back it goes. */
+  marketBars: { args: { market: string; timeframe: string; bars: number; all?: boolean }; result: Omit<ChartBars, 'market' | 'timeframe'> };
   /** `?debug`: whether the worker hears the page — how many messages it has had, and the market a chart was last asked for. */
   ping: { args: { id: string }; result: { worker: string; up: number; got: number; slots: number; asked: string | null } };
 }
@@ -303,15 +343,24 @@ export type MagnetMode = 'off' | 'weak' | 'strong';
 /** `hold`: a finger kept still where it went down, timed by the page. */
 export type PointerKind = 'move' | 'down' | 'up' | 'leave' | 'dblclick' | 'hold';
 
+/**
+ * A chart as its minimap is told of it: the times at its left and right edges,
+ * the oldest it can be taken to, a replay's moment (0: none), whether this is
+ * the end of a move the minimap asked for, and the timeframe it is all of.
+ */
+export type MiniView = [from: number, to: number, reach: number, replay: number, done: boolean, timeframe: string];
+
 export type ToWorker =
-  /** `feed`: the liquidation feed's layer, over the other two. `flat`: shapes on the 2D canvas even where WebGL2 is available (development only). */
+  /** `feed`: what moves over the chart, over the other two: the crosshair, the scales, the countdown and the liquidation feed. `flat`: shapes on the 2D canvas even where WebGL2 is available (development only). */
   | { t: 'create'; id: string; gl: OffscreenCanvas; text: OffscreenCanvas; feed: OffscreenCanvas; width: number; height: number; dpr: number; flat?: boolean }
   | { t: 'destroy'; id: string }
   /** Off screen (a tab not shown): not drawn, its bars and streams kept. */
-  | { t: 'visible'; id: string; value: boolean }
+  /** `parked`: its panel is off screen (a tab behind, a desktop left), the engine free to let it go when it needs the room. */
+  | { t: 'visible'; id: string; value: boolean; parked?: boolean }
   | { t: 'resize'; id: string; width: number; height: number; dpr: number }
   /** `bars`: how many bars of `timeframe` to open with, when not the usual screenful. */
-  | { t: 'market'; id: string; market: string; timeframe: string; bars?: number }
+  /** `force`: loaded again even when it is the market held, as the chart's refresh button asks. */
+  | { t: 'market'; id: string; market: string; timeframe: string; bars?: number; force?: boolean }
   | { t: 'studies'; id: string; value: string }
   /** The reader's formulas on this chart, worked out on its closed bars. */
   | { t: 'formulas'; id: string; value: FormulaRun[] }
@@ -323,7 +372,7 @@ export type ToWorker =
   | { t: 'depth'; id: string; bars: number }
   | { t: 'hidden'; id: string; value: string }
   | { t: 'studyStyles'; id: string; value: string }
-  | { t: 'log'; id: string; value: boolean }
+  | { t: 'log'; id: string; value: number }
   /** A TPO period — `1d`, `london`, `custom`… — drawn as profiles of the loaded bars. Empty: candles. */
   | { t: 'tpo'; id: string; value: string }
   /** TPO options, `key=value;key=value`. */
@@ -337,13 +386,19 @@ export type ToWorker =
   | { t: 'tool'; id: string; value: string; style: Record<string, string | number | boolean> }
   | { t: 'magnet'; id: string; value: MagnetMode }
   | { t: 'drawings'; id: string; list: DrawingShape[] }
-  /** The market's active price alerts. */
-  | { t: 'alerts'; id: string; list: { id: number; price: number; style?: AlertStyle }[] }
-  /** Minutes whose taker flow ran hard, marked on the candles. */
-  | { t: 'flow'; id: string; marks: { at: number; price: number; usd: number }[] }
+  /** `auth`: what the reader's own pictures are asked for with. */
+  | { t: 'layer'; id: string; canvas: OffscreenCanvas; auth: Record<string, string> }
+  /** A box drawn on a pane's plot, its top left corner and the one across, to zoom in on; none for back from the last one. */
+  | { t: 'zoomBox'; id: string; box?: readonly [x0: number, y0: number, x1: number, y1: number] }
+  /** The best bid and ask now, NaN for none. */
+  | { t: 'quote'; id: string; bid: number; ask: number }
+  /** The market's active price alerts, as `alertLines` lays them out. */
+  | { t: 'alerts'; id: string; flat: Float64Array }
+  /** Minutes whose taker flow ran hard, marked on the candles: each its time, price, net flow and radius, one after the other (lib/flow `flowFlat`). */
+  | { t: 'flow'; id: string; flat: Float64Array }
   /** Volume by price: per bar, its time, how many levels follow, then each
    *  level as price, coins bought, coins sold. */
-  | { t: 'footprint'; id: string; flat: Float64Array; grid: number; fitted: boolean }
+  | { t: 'footprint'; id: string; flat: Float64Array; grid: number; fitted: boolean; keep?: number }
   | { t: 'footprintShown'; id: string; value: boolean }
   | { t: 'footprintOptions'; id: string; value: string }
   /** A bar replay from the bar at `x` on the chart: it is the last one shown. */
@@ -353,17 +408,30 @@ export type ToWorker =
   /** A replay at a moment already known, or null for the present: at the newest bars, or left where it is scrolled. */
   | { t: 'replayAt'; id: string; at: number | null; keepView?: boolean }
   | { t: 'selected'; id: string; value: number | null }
+  /** The indicator shown picked, by its id or its layer's; none with an empty one. */
+  | { t: 'pickStudy'; id: string; value: string }
   | { t: 'resetView'; id: string }
-  | { t: 'autoScale'; id: string }
+  | { t: 'autoScale'; id: string; on: boolean }
   | { t: 'range'; id: string; days: number | null }
   /** The bars from `from` to `to` (ms) fill the plot. */
   | { t: 'span'; id: string; from: number; to: number }
+  /** The chart a minimap (`strip`, its number) is of (null: none), told of on `port` as `MiniView` after each frame; the port comes once, and `gone` is its last. `url`: the engine's side of it (mini.ts); `days`: how far back it goes. */
+  | { t: 'mini'; strip: number; id: string | null; url: string; port?: MessagePort; gone?: true }
+  /** The minimap moved: the right edge to `to` at the zoom it is at, or, with `from`, those bars filling the plot. Older bars are read for it. */
+  | { t: 'go'; id: string; to: number; from?: number; url?: string }
   /** `shift`: held, so lines being drawn stay level. `ctrl` (or Cmd): a weak magnet while held. */
   | { t: 'pointer'; id: string; kind: PointerKind; x: number; y: number; button: number; shift?: boolean; ctrl?: boolean; touch?: boolean }
-  | { t: 'wheel'; id: string; x: number; y: number; dx: number; dy: number }
+  /** `all`: Alt+Shift held, every chart takes the zoom. `pin`: Alt held, the zoom is about the pointer. */
+  | { t: 'wheel'; id: string; x: number; y: number; dx: number; dy: number; all?: boolean; pin?: boolean }
+  /** What the chart draws now, and the zoom (pixels a bar) and right offset (bars) the panel saved for it; NaN: none. */
+  | { t: 'view'; id: string; kind: ViewKind; spacing: number; right: number }
+  /** The reader's default view for what the chart draws now, which a double-click on the time axis goes to; NaN: none. */
+  | { t: 'viewDefault'; id: string; spacing: number; right: number }
   | { t: 'theme'; key: string; value: string }
+  /** A heatmap under the chart: the port its worker hears the view on (null: gone), and the background to draw (see-through while it is on). */
+  | { t: 'heat'; id: string; port?: MessagePort | null; bg: string }
   /** What the layout keeps in step across its charts: the crosshair's time, and the time at the right edge. */
-  | { t: 'sync'; crosshair: boolean; time: boolean }
+  | { t: 'sync'; crosshair: boolean; time: boolean; zoom: boolean }
   /** Every exchange's mark, as `markSpec` writes it, numbered by MARK_ORDER. */
   | { t: 'marks'; list: { index: number; box: number; spec: string }[] }
   /** The reader's time zone, minutes east of UTC, for every chart. */
@@ -372,8 +440,10 @@ export type ToWorker =
   | { t: 'demoLiquidations'; id: string; perMinute: number }
   /** Development only: the chart's GPU context lost as iOS loses it, and back after `ms` (never when negative). */
   | { t: 'loseGpu'; id: string; ms: number }
+  | { t: 'evict'; id: string }
   /** The ticker's perpetual on each exchange that lists it, for the liquidation feed. */
   | { t: 'liquidationMarkets'; id: string; markets: string[] }
+  | { t: 'liquidated'; id: string; usd: number; long: boolean; venue: string }
   | { t: 'call'; req: number; name: CallName; args: unknown };
 
 export type FromWorker =
@@ -384,6 +454,8 @@ export type FromWorker =
   | { t: 'studies'; id: string; value: StudyMeta[] }
   | { t: 'event'; id: string; event: ChartEvent }
   | { t: 'status'; id: string; value: ChartStatus }
+  /** A parked chart let go for room: its panel builds a new one when shown. */
+  | { t: 'evicted'; id: string }
   | { t: 'price'; id: string; market: string; price: number; precision: number }
   | { t: 'replay'; id: string; value: ReplayState }
   | { t: 'bars'; id: string; value: ChartBars }

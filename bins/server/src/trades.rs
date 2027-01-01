@@ -1,42 +1,27 @@
-//! The exchanges' public trades: where they come from, how to ask, and how to
-//! read one. Two things here listen — the alert watcher for the price, the flow
-//! collector for which side was the aggressor — so the wire talk lives in one
-//! place and both see the same trade.
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
+//! The exchanges' public trades, for the two readers that listen — the alert
+//! watcher for the price, the flow collector for which side was the aggressor.
+//! What each exchange's stream looks like lives with that exchange, in
+//! `tradoor_venues` (its `TRADES`, see `feed`); this asks it, so both readers
+//! see the same trade.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
-use tradoor_venues::{Kind, Venue};
+use tradoor_venues::feed::{self, TradeFeed};
+use tradoor_venues::Venue;
 
-/// The public streams each venue's trades come on, best first. A venue with
-/// more than one is tried in turn: an address that answers but then says
-/// nothing is as useless as one that refuses, and which is which moves with the
-/// network — the page carries the same lists for the same reason.
+pub use tradoor_venues::feed::Print;
+
+fn feed(venue: Venue) -> Option<&'static TradeFeed> {
+    feed::trades(venue)
+}
+
+/// The public streams each venue's trades come on, best first; none for an index.
 pub fn stream_urls(venue: Venue) -> &'static [&'static str] {
-    match venue {
-        Venue::BinanceSpot => &["wss://stream.binance.com:9443/ws", "wss://data-stream.binance.vision/ws"],
-        Venue::BinancePerp => &["wss://fstream.binance.com/market/ws", "wss://fstream.binance.com/ws"],
-        Venue::BybitSpot => &["wss://stream.bybit.com/v5/public/spot"],
-        Venue::BybitPerp => &["wss://stream.bybit.com/v5/public/linear"],
-        Venue::OkxSpot | Venue::OkxPerp => &["wss://ws.okx.com/ws/v5/public"],
-        Venue::HyperliquidPerp => &["wss://api.hyperliquid.xyz/ws"],
-        Venue::BitgetSpot | Venue::BitgetPerp => &["wss://ws.bitget.com/v2/ws/public"],
-        Venue::KrakenSpot => &["wss://ws.kraken.com/v2"],
-        Venue::KrakenPerp => &["wss://futures.kraken.com/ws/v1"],
-        Venue::LighterPerp => &["wss://mainnet.zklighter.elliot.ai/stream"],
-        Venue::GateSpot => &["wss://api.gateio.ws/ws/v4/"],
-        Venue::GatePerp => &["wss://fx-ws.gateio.ws/v4/ws/usdt"],
-        Venue::AsterSpot => &["wss://sstream.asterdex.com/ws"],
-        Venue::AsterPerp => &["wss://fstream.asterdex.com/ws"],
-        Venue::HtxSpot => &["wss://api.huobi.pro/ws"],
-        Venue::HtxPerp => &["wss://api.hbdm.com/linear-swap-ws"],
-        Venue::BitfinexSpot | Venue::BitfinexPerp => &["wss://api-pub.bitfinex.com/ws/2"],
-        Venue::DeribitPerp => &["wss://www.deribit.com/ws/api/v2"],
-        Venue::CoinbaseSpot => &["wss://ws-feed.exchange.coinbase.com"],
-        Venue::BitstampSpot | Venue::BitstampPerp => &["wss://ws.bitstamp.net"],
-        // An index is worked out here: nothing trades on it.
-        Venue::Index => &[],
-    }
+    feed(venue).map_or(&[], |f| (f.urls)(venue))
 }
 
 /// Whether a venue calls its markets something other than we do, so the names
@@ -48,88 +33,28 @@ pub fn renames(venue: Venue) -> bool {
 }
 
 /// What to send to ask for these markets' trades, in the exchange's own names.
-/// Most take one frame for the lot; Hyperliquid takes one subscription each.
 pub fn subscribe(venue: Venue, symbols: &[String]) -> Vec<String> {
-    match venue {
-        Venue::BybitSpot | Venue::BybitPerp => {
-            let args: Vec<String> = symbols.iter().map(|s| format!("\"publicTrade.{s}\"")).collect();
-            vec![format!("{{\"op\":\"subscribe\",\"args\":[{}]}}", args.join(","))]
-        }
-        Venue::OkxSpot | Venue::OkxPerp => {
-            let args: Vec<String> = symbols.iter().map(|s| format!("{{\"channel\":\"trades\",\"instId\":\"{s}\"}}")).collect();
-            vec![format!("{{\"op\":\"subscribe\",\"args\":[{}]}}", args.join(","))]
-        }
-        Venue::HyperliquidPerp => symbols.iter().map(|s| format!("{{\"method\":\"subscribe\",\"subscription\":{{\"type\":\"trades\",\"coin\":\"{s}\"}}}}")).collect(),
-        Venue::BitgetSpot | Venue::BitgetPerp => {
-            let inst = if venue.kind() == Kind::Perp { "USDT-FUTURES" } else { "SPOT" };
-            let args: Vec<String> = symbols.iter().map(|s| format!("{{\"instType\":\"{inst}\",\"channel\":\"trade\",\"instId\":\"{s}\"}}")).collect();
-            vec![format!("{{\"op\":\"subscribe\",\"args\":[{}]}}", args.join(","))]
-        }
-        Venue::KrakenSpot => vec![format!("{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"trade\",\"symbol\":[{}]}}}}", quoted(symbols))],
-        Venue::KrakenPerp => vec![format!("{{\"event\":\"subscribe\",\"feed\":\"trade\",\"product_ids\":[{}]}}", quoted(symbols))],
-        // Lighter is asked with a slash and answers with a colon.
-        Venue::LighterPerp => symbols.iter().map(|s| format!("{{\"type\":\"subscribe\",\"channel\":\"market_stats/{s}\"}}")).collect(),
-        Venue::GateSpot | Venue::GatePerp => {
-            let channel = if venue == Venue::GateSpot { "spot.trades" } else { "futures.trades" };
-            vec![format!("{{\"time\":{},\"channel\":\"{channel}\",\"event\":\"subscribe\",\"payload\":[{}]}}", tradoor_store::now_ms() / 1000, quoted(symbols))]
-        }
-        Venue::HtxSpot | Venue::HtxPerp => symbols.iter().map(|s| format!("{{\"sub\":\"market.{s}.trade.detail\",\"id\":\"{s}\"}}")).collect(),
-        Venue::BitfinexSpot | Venue::BitfinexPerp => symbols.iter().map(|s| format!("{{\"event\":\"subscribe\",\"channel\":\"trades\",\"symbol\":\"{s}\"}}")).collect(),
-        Venue::DeribitPerp => {
-            let channels: Vec<String> = symbols.iter().map(|s| format!("\"trades.{s}.100ms\"")).collect();
-            vec![format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"public/subscribe\",\"params\":{{\"channels\":[{}]}}}}", channels.join(","))]
-        }
-        // The heartbeat is what keeps a socket on a quiet product from looking dead.
-        Venue::CoinbaseSpot => vec![format!("{{\"type\":\"subscribe\",\"product_ids\":[{}],\"channels\":[\"matches\",\"heartbeat\"]}}", quoted(symbols))],
-        Venue::BitstampSpot | Venue::BitstampPerp => symbols.iter().map(|s| format!("{{\"event\":\"bts:subscribe\",\"data\":{{\"channel\":\"live_trades_{s}\"}}}}")).collect(),
-        // Binance, and Aster, which speaks as Binance does.
-        _ => {
-            let params: Vec<String> = symbols.iter().map(|s| format!("\"{}@aggTrade\"", s.to_lowercase())).collect();
-            vec![format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":1}}", params.join(","))]
-        }
-    }
+    feed(venue).map_or_else(Vec::new, |f| (f.subscribe)(venue, symbols))
 }
 
-/// What keeps a socket open where the exchange asks for it, or shows it is still
-/// answering where a market may say nothing for minutes. Binance does not need it.
+/// What keeps a socket open where the exchange asks for it.
 pub fn ping(venue: Venue) -> Option<String> {
-    let word = match venue {
-        Venue::BybitSpot | Venue::BybitPerp => "{\"op\":\"ping\"}",
-        // OKX and Bitget want the bare word, and close a socket that says
-        // nothing for thirty seconds.
-        Venue::OkxSpot | Venue::OkxPerp | Venue::BitgetSpot | Venue::BitgetPerp => "ping",
-        Venue::HyperliquidPerp | Venue::KrakenSpot => "{\"method\":\"ping\"}",
-        Venue::KrakenPerp => "{\"event\":\"ping\"}",
-        // Gate leaves a ping without the time unanswered.
-        Venue::GateSpot => return Some(format!("{{\"time\":{},\"channel\":\"spot.ping\"}}", tradoor_store::now_ms() / 1000)),
-        Venue::GatePerp => return Some(format!("{{\"time\":{},\"channel\":\"futures.ping\"}}", tradoor_store::now_ms() / 1000)),
-        Venue::AsterSpot | Venue::AsterPerp => "{\"method\":\"LIST_SUBSCRIPTIONS\",\"id\":0}",
-        Venue::DeribitPerp => "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"public/test\"}",
-        Venue::BitstampSpot | Venue::BitstampPerp => "{\"event\":\"bts:heartbeat\"}",
-        _ => return None,
-    };
-    Some(word.to_string())
+    feed(venue).and_then(|f| (f.ping)(venue))
 }
 
 /// Whether a venue's frames arrive gzipped, as binary.
 pub fn gzipped(venue: Venue) -> bool {
-    matches!(venue, Venue::HtxSpot | Venue::HtxPerp)
+    feed(venue).is_some_and(|f| f.gzipped)
 }
 
-/// The answer to a frame of the exchange's own. HTX pings, and closes a socket
-/// that does not answer.
+/// The answer to a frame of the exchange's own, such as its ping.
 pub fn reply(venue: Venue, text: &str) -> Option<String> {
-    if !gzipped(venue) || !text.starts_with("{\"ping\"") {
-        return None;
-    }
-    let frame: Value = serde_json::from_str(text).ok()?;
-    Some(json!({ "pong": frame.get("ping")? }).to_string())
+    feed(venue).and_then(|f| (f.reply)(venue, text))
 }
 
-/// Markets one socket can follow: Bitfinex allows 25 channels on a connection,
-/// and the rest of a longer list would simply be refused.
+/// Markets one socket can follow.
 pub fn most_symbols(venue: Venue) -> usize {
-    if matches!(venue, Venue::BitfinexSpot | Venue::BitfinexPerp) { 25 } else { usize::MAX }
+    feed(venue).map_or(usize::MAX, |f| f.most_symbols)
 }
 
 /// Bitfinex numbers a subscription when it answers, and sends only that number
@@ -158,179 +83,13 @@ impl Channels {
     }
 }
 
-fn quoted(symbols: &[String]) -> String {
-    symbols.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(",")
-}
-
-/// One trade as both readers need it: what it cost, how much, and whether the
-/// aggressor was buying — the taker's side, which is what flow counts.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Print<'a> {
-    pub symbol: &'a str,
-    pub price: f64,
-    pub qty: f64,
-    pub buy: bool,
-    pub at: i64,
-}
-
-/// A time an exchange writes as a string of milliseconds, which Gate takes to six decimals.
-fn millis(v: &Value) -> i64 {
-    v.as_str().and_then(|t| t.parse::<f64>().ok()).map(|t| t as i64).or_else(|| v.as_i64()).unwrap_or_default()
-}
-
-fn num(v: &Value) -> Option<f64> {
-    match v {
-        Value::String(s) => s.parse().ok(),
-        _ => v.as_f64(),
-    }
-    .filter(|p: &f64| p.is_finite() && *p > 0.0)
-}
-
 /// The trades in one frame. Anything else — a subscription answer, a heartbeat
 /// — carries no trade and is skipped. The frame is parsed into `into` so the
 /// borrowed symbols stay alive as long as the caller needs them.
 pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>) {
     into.clear();
-    match venue {
-        Venue::OkxSpot | Venue::OkxPerp => {
-            if frame["arg"]["channel"] != "trades" {
-                return;
-            }
-            let Some(rows) = frame["data"].as_array() else { return };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(qty)) = (r["instId"].as_str(), num(&r["px"]), num(&r["sz"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["ts"]) });
-            }
-        }
-        Venue::HyperliquidPerp => {
-            if frame["channel"] != "trades" {
-                return;
-            }
-            let Some(rows) = frame["data"].as_array() else { return };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(qty)) = (r["coin"].as_str(), num(&r["px"]), num(&r["sz"])) else { continue };
-                // `B` is the aggressor buying, `A` taking the ask away.
-                into.push(Print { symbol, price, qty, buy: r["side"] == "B", at: r["time"].as_i64().unwrap_or_default() });
-            }
-        }
-        Venue::BitgetSpot | Venue::BitgetPerp => {
-            if frame["arg"]["channel"] != "trade" {
-                return;
-            }
-            let (Some(symbol), Some(rows)) = (frame["arg"]["instId"].as_str(), frame["data"].as_array()) else { return };
-            for r in rows {
-                let (Some(price), Some(qty)) = (num(&r["price"]), num(&r["size"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["ts"]) });
-            }
-        }
-        Venue::KrakenSpot => {
-            if frame["channel"] != "trade" {
-                return;
-            }
-            let Some(rows) = frame["data"].as_array() else { return };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(qty)) = (r["symbol"].as_str(), num(&r["price"]), num(&r["qty"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: 0 });
-            }
-        }
-        Venue::KrakenPerp => {
-            // One trade a frame, or a snapshot of the last few on subscribing.
-            let rows: Vec<&Value> = match frame["feed"].as_str() {
-                Some("trade") => vec![frame],
-                Some("trade_snapshot") => frame["trades"].as_array().map(|r| r.iter().collect()).unwrap_or_default(),
-                _ => return,
-            };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(qty)) = (r["product_id"].as_str().or_else(|| frame["product_id"].as_str()), num(&r["price"]), num(&r["qty"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: r["time"].as_i64().unwrap_or_default() });
-            }
-        }
-        Venue::LighterPerp => {
-            // Lighter streams the market rather than each trade: the last price
-            // is there, which is what an alert reads; flow is not followed here.
-            let Some(market) = frame["channel"].as_str().and_then(|c| c.strip_prefix("market_stats:")) else { return };
-            let Some(price) = num(&frame["market_stats"]["last_trade_price"]) else { return };
-            into.push(Print { symbol: market, price, qty: 0.0, buy: false, at: 0 });
-        }
-        Venue::GateSpot => {
-            let r = &frame["result"];
-            if frame["channel"] != "spot.trades" || frame["event"] != "update" {
-                return;
-            }
-            let (Some(symbol), Some(price), Some(qty)) = (r["currency_pair"].as_str(), num(&r["price"]), num(&r["amount"])) else { return };
-            into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["create_time_ms"]) });
-        }
-        Venue::GatePerp => {
-            if frame["channel"] != "futures.trades" || frame["event"] != "update" {
-                return;
-            }
-            let Some(rows) = frame["result"].as_array() else { return };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(size)) = (r["contract"].as_str(), num(&r["price"]), r["size"].as_f64()) else { continue };
-                // In contracts; a negative size is a sale. It is the price that is read here.
-                into.push(Print { symbol, price, qty: size.abs(), buy: size > 0.0, at: millis(&r["create_time_ms"]) });
-            }
-        }
-        Venue::HtxSpot | Venue::HtxPerp => {
-            let Some(symbol) = frame["ch"].as_str().and_then(|c| c.strip_prefix("market.")).and_then(|c| c.strip_suffix(".trade.detail")) else { return };
-            let Some(rows) = frame["tick"]["data"].as_array() else { return };
-            for r in rows {
-                let (Some(price), Some(qty)) = (num(&r["price"]), num(&r["amount"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["direction"] == "buy", at: millis(&r["ts"]) });
-            }
-        }
-        // As `Channels` leaves it: `[id, time, amount, price]`, a negative amount a sale.
-        Venue::BitfinexSpot | Venue::BitfinexPerp => {
-            let t = &frame["trade"];
-            let (Some(symbol), Some(price), Some(amount)) = (frame["symbol"].as_str(), num(&t[3]), t[2].as_f64()) else { return };
-            into.push(Print { symbol, price, qty: amount.abs(), buy: amount > 0.0, at: millis(&t[1]) });
-        }
-        Venue::DeribitPerp => {
-            if !frame["params"]["channel"].as_str().is_some_and(|c| c.starts_with("trades.")) {
-                return;
-            }
-            let Some(rows) = frame["params"]["data"].as_array() else { return };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(qty)) = (r["instrument_name"].as_str(), num(&r["price"]), num(&r["amount"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["direction"] == "buy", at: millis(&r["timestamp"]) });
-            }
-        }
-        Venue::CoinbaseSpot => {
-            if frame["type"] != "match" {
-                return;
-            }
-            let (Some(symbol), Some(price), Some(qty)) = (frame["product_id"].as_str(), num(&frame["price"]), num(&frame["size"])) else { return };
-            // `side` is the maker's, so the taker bought when it is a sell.
-            into.push(Print { symbol, price, qty, buy: frame["side"] == "sell", at: 0 });
-        }
-        Venue::BitstampSpot | Venue::BitstampPerp => {
-            if frame["event"] != "trade" {
-                return;
-            }
-            let Some(symbol) = frame["channel"].as_str().and_then(|c| c.strip_prefix("live_trades_")) else { return };
-            let d = &frame["data"];
-            let (Some(price), Some(qty)) = (num(&d["price"]), num(&d["amount"])) else { return };
-            // `type` 0 is a buy. Spot's `timestamp` is in seconds and a perpetual's in milliseconds.
-            into.push(Print { symbol, price, qty, buy: d["type"] == 0, at: millis(&d["microtimestamp"]) / 1000 });
-        }
-        Venue::BybitSpot | Venue::BybitPerp => {
-            if !frame["topic"].as_str().is_some_and(|t| t.starts_with("publicTrade.")) {
-                return;
-            }
-            let Some(rows) = frame["data"].as_array() else { return };
-            for r in rows {
-                let (Some(symbol), Some(price), Some(qty)) = (r["s"].as_str(), num(&r["p"]), num(&r["v"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["S"] == "Buy", at: r["T"].as_i64().unwrap_or_default() });
-            }
-        }
-        _ => {
-            if frame["e"] != "aggTrade" {
-                return;
-            }
-            let (Some(symbol), Some(price), Some(qty)) = (frame["s"].as_str(), num(&frame["p"]), num(&frame["q"])) else { return };
-            // `m` is whether the BUYER was the maker, so the taker bought when it is false.
-            into.push(Print { symbol, price, qty, buy: frame["m"] == false, at: frame["T"].as_i64().unwrap_or_default() });
-        }
+    if let Some(f) = feed(venue) {
+        (f.read)(venue, frame, into);
     }
 }
 
@@ -467,6 +226,41 @@ mod tests {
         assert_eq!(reply(Venue::BinancePerp, r#"{"ping":1}"#), None);
         assert_eq!(subscribe(Venue::HtxSpot, &["btcusdt".to_string()]), [r#"{"sub":"market.btcusdt.trade.detail","id":"btcusdt"}"#]);
         assert!(gzipped(Venue::HtxSpot) && !gzipped(Venue::GateSpot));
+    }
+
+    // Captured 2026-11-18.
+    #[test]
+    fn bingx_trades_and_pings() {
+        let perp = r#"{"code":0,"dataType":"BTC-USDT@trade","data":[{"t":"763380908","q":"0.0008","p":"64053.8","T":1795006913084,"m":true,"s":"BTC-USDT"}]}"#;
+        assert_eq!(timed_prints(Venue::BingxPerp, perp), [("BTC-USDT".to_string(), 64_053.8, 0.0008, false, 1_795_006_913_084)]);
+        let spot = r#"{"code":0,"data":{"E":1795007347321,"T":1795007347307,"e":"trade","m":false,"p":"64047.03","q":"0.109742","s":"BTC-USDT","t":"248479918"},"dataType":"BTC-USDT@trade","success":true}"#;
+        assert_eq!(timed_prints(Venue::BingxSpot, spot), [("BTC-USDT".to_string(), 64_047.03, 0.109742, true, 1_795_007_347_307)]);
+        assert!(prints(Venue::BingxPerp, r#"{"code":0,"dataType":"BTC-USDT@depth20@500ms","data":{"bids":[]}}"#).is_empty());
+        assert_eq!(reply(Venue::BingxPerp, "Ping").as_deref(), Some("Pong"));
+        assert_eq!(reply(Venue::BingxSpot, r#"{"ping":"21cdde74","time":"2026-11-18T21:09:56.293+0800"}"#).as_deref(), Some(r#"{"pong":"21cdde74","time":"2026-11-18T21:09:56.293+0800"}"#));
+        assert_eq!(subscribe(Venue::BingxPerp, &["BTC-USDT".to_string()]), [r#"{"id":"BTC-USDT","reqType":"sub","dataType":"BTC-USDT@trade"}"#]);
+        assert!(gzipped(Venue::BingxSpot) && gzipped(Venue::BingxPerp));
+    }
+
+    // Captured 2026-11-27.
+    // Captured 2026-12-02.
+    #[test]
+    fn bitunix_trades_and_pings() {
+        let frame = r#"{"ch":"trade","symbol":"BTCUSDT","ts":1796219858159,"data":[{"t":"2026-12-02T13:57:37Z","p":"59855","v":"0.0073","s":"sell"},{"t":"2026-12-02T13:57:37Z","p":"59855.1","v":"0.0375","s":"buy"}]}"#;
+        assert_eq!(timed_prints(Venue::BitunixPerp, frame), [("BTCUSDT".to_string(), 59_855.0, 0.0073, false, 1_796_219_858_159), ("BTCUSDT".to_string(), 59_855.1, 0.0375, true, 1_796_219_858_159)]);
+        assert!(prints(Venue::BitunixPerp, r#"{"op":"ping","ts":1796220063015,"pong":1796220063,"ping":1}"#).is_empty());
+        assert_eq!(subscribe(Venue::BitunixPerp, &["BTCUSDT".to_string()]), [r#"{"op":"subscribe","args":[{"symbol":"BTCUSDT","ch":"trade"}]}"#]);
+        assert_eq!(ping(Venue::BitunixPerp).as_deref(), Some(r#"{"op":"ping","ping":1}"#));
+    }
+
+    #[test]
+    fn blofin_trades_and_pings() {
+        let frame = r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[{"instId":"BTC-USDT","tradeId":"51792032918","price":"60493.5","size":"7","side":"buy","ts":"1795714410337"}]}"#;
+        assert_eq!(timed_prints(Venue::BlofinPerp, frame), [("BTC-USDT".to_string(), 60_493.5, 7.0, true, 1_795_714_410_337)]);
+        assert!(prints(Venue::BlofinPerp, r#"{"event":"subscribe","arg":{"channel":"trades","instId":"BTC-USDT"}}"#).is_empty());
+        assert!(prints(Venue::BlofinPerp, "pong").is_empty());
+        assert_eq!(subscribe(Venue::BlofinPerp, &["BTC-USDT".to_string()]), [r#"{"op":"subscribe","args":[{"channel":"trades","instId":"BTC-USDT"}]}"#]);
+        assert_eq!(ping(Venue::BlofinPerp).as_deref(), Some("ping"));
     }
 
     #[test]

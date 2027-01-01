@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Name lookups that get past ISP blocklists.
 //!
 //! Some networks answer the exchanges' names with a block page — Indonesia's
@@ -8,20 +11,33 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::http::Uri;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Uri};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::inflate::{self, Inflating};
+
+/// A socket to an exchange, compressed where it was asked to be (see inflate).
+pub type Socket = WebSocketStream<Inflating<MaybeTlsStream<TcpStream>>>;
+
 /// Names under these are looked up over HTTPS.
-const EXCHANGE_DOMAINS: [&str; 16] = [
+const EXCHANGE_DOMAINS: [&str; 32] = [
     "binance.com",
     "binance.vision",
     "bybit.com",
+    "bybit.id",
+    "bybit.kz",
+    "bybitgeorgia.ge",
+    "bybit.ae",
     "okx.com",
     "bitget.com",
     "hyperliquid.xyz",
@@ -35,9 +51,24 @@ const EXCHANGE_DOMAINS: [&str; 16] = [
     "huobi.pro",
     "coinbase.com",
     "bitstamp.net",
+    "bingx.com",
+    "blofin.com",
+    "bitunix.com",
+    "upbit.com",
+    "bithumb.com",
+    "kucoin.com",
+    "crypto.com",
+    "hashkey.com",
+    "mexc.com",
+    "orderly.org",
+    "nado.xyz",
+    "poloniex.com",
 ];
 /// DNS-over-HTTPS endpoints, by address: asking a resolver for their names would defeat the point.
 const ENDPOINTS: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
+
+/// How long past its time an address still serves while it is asked for again.
+const STALE_FOR: Duration = Duration::from_secs(900);
 
 pub fn is_exchange_host(host: &str) -> bool {
     EXCHANGE_DOMAINS.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|rest| rest.ends_with('.')))
@@ -62,6 +93,23 @@ impl Doh {
         if let Some(ips) = self.cache.lock().ok().and_then(|c| c.get(host).filter(|(_, until)| *until > Instant::now()).map(|(ips, _)| ips.clone())) {
             return Ok(ips);
         }
+        self.ask(host).await
+    }
+
+    /// The addresses last known of an exchange's host and whether they are past their time, asked for again then, by the
+    /// first to notice: an order does not wait for a resolver to say what it said a minute ago.
+    fn known(&self, host: &str) -> Option<(Vec<IpAddr>, bool)> {
+        let now = Instant::now();
+        let mut cache = self.cache.lock().ok()?;
+        let (ips, until) = cache.get_mut(host).filter(|(_, until)| *until + STALE_FOR > now)?;
+        let past = *until <= now;
+        if past {
+            *until = now + Duration::from_secs(10);
+        }
+        Some((ips.clone(), past))
+    }
+
+    async fn ask(&self, host: &str) -> Result<Vec<IpAddr>, String> {
         for endpoint in ENDPOINTS {
             let Ok(url) = reqwest::Url::parse_with_params(endpoint, &[("name", host), ("type", "A")]) else { continue };
             let Ok(res) = self.http.get(url).header("accept", "application/dns-json").send().await else { continue };
@@ -87,8 +135,27 @@ impl Doh {
         Arc::new(Resolver(self.clone()))
     }
 
-    /// A WebSocket to `url`, its host looked up this way.
-    pub async fn connect_ws(&self, url: &str) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    /// A WebSocket to `url`, its host looked up this way. A `bullet:` address
+    /// (see tradoor_venues::feed::BULLET) is asked for the socket's own first;
+    /// a `deflate:` one (feed::DEFLATE) is opened compressed, a `decimal:` one
+    /// (feed::DECIMAL) asking for fractions.
+    pub async fn connect_ws(&self, url: &str) -> anyhow::Result<Socket> {
+        let (url, deflate) = match url.strip_prefix(tradoor_venues::feed::DEFLATE) {
+            Some(rest) => (rest, true),
+            None => (url, false),
+        };
+        let (url, decimal) = match url.strip_prefix(tradoor_venues::feed::DECIMAL) {
+            Some(rest) => (rest, true),
+            None => (url, false),
+        };
+        let address;
+        let url = match url.strip_prefix(tradoor_venues::feed::BULLET) {
+            Some(bullet) => {
+                address = self.socket_address(bullet).await?;
+                address.as_str()
+            }
+            None => url,
+        };
         let uri: Uri = url.parse()?;
         let host = uri.host().ok_or_else(|| anyhow::anyhow!("{url} has no host"))?;
         let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
@@ -96,15 +163,72 @@ impl Doh {
         let mut last = None;
         for ip in ips {
             match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(SocketAddr::new(ip, port))).await {
-                Ok(Ok(stream)) => {
-                    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, stream, None, None).await?;
-                    return Ok(ws);
-                }
+                Ok(Ok(stream)) => return handshake(url, stream, deflate, decimal).await,
                 Ok(Err(e)) => last = Some(e.to_string()),
                 Err(_) => last = Some(format!("connecting to {ip} timed out")),
             }
         }
         anyhow::bail!("could not reach {host}: {}", last.unwrap_or_else(|| "no addresses".into()))
+    }
+}
+
+/// A WebSocket to `url`, looked up by the system: for tests on this machine.
+pub async fn connect_plain(url: &str) -> anyhow::Result<Socket> {
+    let uri: Uri = url.parse()?;
+    let host = uri.host().ok_or_else(|| anyhow::anyhow!("{url} has no host"))?;
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    handshake(url, TcpStream::connect((host, port)).await?, false, false).await
+}
+
+/// TLS where the address says so, as the socket library would do it, then
+/// the WebSocket over it, with the compressed reader between where asked.
+async fn handshake(url: &str, stream: TcpStream, deflate: bool, decimal: bool) -> anyhow::Result<Socket> {
+    let mut request = url.into_client_request()?;
+    if deflate {
+        request.headers_mut().insert("Sec-WebSocket-Extensions", HeaderValue::from_static(inflate::OFFER));
+    }
+    if decimal {
+        let (name, value) = tradoor_venues::feed::DECIMAL_SIZES;
+        request.headers_mut().insert(name, HeaderValue::from_static(value));
+    }
+    let stream = if request.uri().scheme_str() == Some("wss") {
+        let host = request.uri().host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_string();
+        let name = ServerName::try_from(host)?;
+        MaybeTlsStream::Rustls(TlsConnector::from(tls()?).connect(name, stream).await?)
+    } else {
+        MaybeTlsStream::Plain(stream)
+    };
+    let (ws, _) = tokio_tungstenite::client_async(request, Inflating::new(stream, deflate)).await?;
+    Ok(ws)
+}
+
+/// The system's root certificates, read once.
+fn tls() -> anyhow::Result<Arc<ClientConfig>> {
+    static CONFIG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let found = rustls_native_certs::load_native_certs();
+            if !found.errors.is_empty() {
+                tracing::warn!(errors = ?found.errors, "reading the system's root certificates");
+            }
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(found.certs);
+            (!roots.is_empty()).then(|| Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+        })
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no root certificates on this system"))
+}
+
+impl Doh {
+    /// KuCoin's socket address and token, from a POST to `bullet`.
+    async fn socket_address(&self, bullet: &str) -> anyhow::Result<String> {
+        let parsed = reqwest::Url::parse(bullet)?;
+        let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("{bullet} has no host"))?;
+        let ips = self.lookup(host).await.map_err(|e| anyhow::anyhow!("looking up {host}: {e}"))?;
+        let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 443)).collect();
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).resolve_to_addrs(host, &addrs).build()?;
+        let answer = http.post(parsed).send().await?.error_for_status()?.text().await?;
+        tradoor_venues::kucoin::socket_address(&answer).ok_or_else(|| anyhow::anyhow!("no socket address in {bullet}'s answer"))
     }
 }
 
@@ -119,7 +243,15 @@ impl Resolve for Resolver {
         let doh = self.0.clone();
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let ips = doh.lookup(&host).await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let ips = match doh.known(&host) {
+                Some((ips, past)) => {
+                    if past {
+                        tokio::spawn(async move { doh.ask(&host).await });
+                    }
+                    ips
+                }
+                None => doh.lookup(&host).await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
+            };
             Ok(Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0))) as Addrs)
         })
     }
@@ -128,6 +260,19 @@ impl Resolve for Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_past_its_time_serves_while_one_asks_again() {
+        let doh = Doh::new().unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        doh.cache.lock().unwrap().insert("api.bitget.com".into(), (vec![ip], ago(5)));
+        doh.cache.lock().unwrap().insert("open-api.bingx.com".into(), (vec![ip], ago(1000)));
+        assert_eq!(doh.known("api.bitget.com"), Some((vec![ip], true)), "the first is told to ask again");
+        assert_eq!(doh.known("api.bitget.com"), Some((vec![ip], false)), "the others are not, for a while");
+        assert_eq!(doh.known("open-api.bingx.com"), None, "one long past is no use");
+        assert_eq!(doh.known("fapi.bitunix.com"), None);
+    }
 
     #[test]
     fn only_exchange_names_go_over_https() {

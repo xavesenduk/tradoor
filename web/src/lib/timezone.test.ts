@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
 import { formatAlertTime, formatClock, formatDateTime, LOCAL_ZONE, offsetLabel, offsetMinutes } from './timezone.ts';
@@ -17,11 +20,11 @@ Deno.test('offsets are minutes east of UTC, daylight saving included', () => {
 Deno.test('times are written in the zone chosen', () => {
   assertEquals(formatClock(at, 'Asia/Jakarta'), '17:19:05');
   assertEquals(formatClock(at, 'UTC'), '10:19:05');
-  assertEquals(formatDateTime(at, 'Asia/Kolkata'), '2026-09-16 15:49 UTC+5:30');
+  assertEquals(formatDateTime(at, 'Asia/Kolkata'), '2026-09-16 15:49:05 UTC+5:30');
   assertEquals([offsetLabel(0), offsetLabel(420), offsetLabel(-210)], ['UTC', 'UTC+7', 'UTC-3:30']);
 });
 
-Deno.test('an alert is dated as TradingView dates it, in any zone setting', () => {
+Deno.test('an alert is dated the same way in any zone setting', () => {
   // Friday 18 September 2026, 16:06 UTC.
   const t = Date.UTC(2026, 8, 18, 16, 6);
   assertEquals(formatAlertTime(t, 'UTC'), "Fri 18 Sep '26 16:06");

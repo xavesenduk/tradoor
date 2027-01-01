@@ -1,0 +1,14 @@
+[package]
+name = "tradoor-spaghetti-wasm"
+description = "The Spaghetti Chart for the browser: up to a few hundred markets' closes held, counted in per cent and placed on the chart, for its own worker: no imports."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tradoor-codec.workspace = true
+tradoor-core.workspace = true

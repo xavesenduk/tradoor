@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 /**
  * The newer exchanges' frames and candles, as they arrived on 2026-11-05, read
@@ -5,7 +8,7 @@
  * parser should not wait on a busy market to be checked.
  */
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { PROTOCOLS, rows } from './venue-pack.ts';
+import { bitunixOpen, PROTOCOLS, rows } from './venue-pack.ts';
 import { restInterval } from './intervals.ts';
 import type { StreamMsg } from './streams.ts';
 import { parseMarket, type MarketRef } from '../lib/markets.ts';
@@ -319,4 +322,93 @@ Deno.test('lengths an exchange lacks, or starts off the chart\'s boundaries, are
   assertEquals(restInterval('kraken-spot', '12h'), '4h');
   assertEquals(restInterval('hyperliquid-perp', '1w'), '1d');
   assertEquals(restInterval('binance-perp', '1M'), '1M');
+});
+
+// Frames and answers as BingX sent them on 2026-11-18.
+Deno.test('BingX: a perpetual bar in a list, a spot bar as K; spot asked by its own names', () => {
+  const perp = read('bingx-perp', [
+    { id: 'x', code: 0, msg: '', dataType: '', data: null },
+    { code: 0, dataType: 'BTC-USDT@kline_1m', s: 'BTC-USDT', data: [{ c: '64053.8', o: '64035.5', h: '64054.2', l: '64034.4', v: '1.3140', T: 1795006860000 }] },
+  ]);
+  assertEquals(perp, [['BTC-USDT@kline_1m', { kind: 'kline', openTime: 1795006860000, open: 64035.5, high: 64054.2, low: 64034.4, close: 64053.8, volume: 1.314, lastTradeId: 0, closed: false }]]);
+  const spot = read('bingx-spot', [
+    { code: 0, dataType: 'BTC-USDT@kline_1min', data: { E: 1795007347320, K: { T: 1795007399999, c: '64047.036', h: '64048.079', i: '1min', l: '64028.41', o: '64028.41', s: 'BTC-USDT', t: 1795007340000, v: '0.36364' }, e: 'kline', s: 'BTC-USDT' }, success: true },
+  ]);
+  assertEquals(spot[0]![0], 'BTC-USDT@kline_1min');
+  assertEquals((spot[0]![1] as { openTime: number; volume: number }).openTime, 1795007340000);
+  const p = PROTOCOLS['bingx-perp']!();
+  const s = PROTOCOLS['bingx-spot']!();
+  assertEquals(p.topic({ kind: 'kline', symbol: 'BTC-USDT', interval: '1h' } as never, 'bingx-perp'), 'BTC-USDT@kline_1h');
+  assertEquals(s.topic({ kind: 'kline', symbol: 'BTC-USDT', interval: '1h' } as never, 'bingx-spot'), 'BTC-USDT@kline_60min');
+  assertEquals(p.frames('subscribe', ['BTC-USDT@kline_1m']), [{ id: 'BTC-USDT@kline_1m', reqType: 'sub', dataType: 'BTC-USDT@kline_1m' }]);
+  assertEquals(p.frames('unsubscribe', ['BTC-USDT@kline_1m']), [{ id: 'BTC-USDT@kline_1m', reqType: 'unsub', dataType: 'BTC-USDT@kline_1m' }]);
+  // The perpetuals' socket closes on one that sends no Pong; spot pings with JSON and gets it back.
+  assertEquals(p.heartbeat, 'Pong');
+  assertEquals(s.heartbeat, undefined);
+  assertEquals(s.reply!({ ping: '21cdde74', time: '2026-11-18T21:09:56.293+0800' }), { pong: '21cdde74', time: '2026-11-18T21:09:56.293+0800' });
+  // Spot's days start at 16:00 UTC: folded from four-hour bars, as the perpetuals' are not.
+  assertEquals(restInterval('bingx-spot', '1d'), '4h');
+  assertEquals(restInterval('bingx-perp', '1d'), '1d');
+});
+
+Deno.test('BingX candles: newest first, put oldest first; an old spot minute page is empty', async () => {
+  const perp = answering({ code: 0, msg: '', data: [{ open: '64052.1', close: '64040.3', high: '64068.2', low: '64020.0', volume: '51.6417', time: 1795006800000 }, { open: '64207.6', close: '64052.1', high: '64364.5', low: '63939.7', volume: '919.4619', time: 1795003200000 }] });
+  assertEquals(await rows(ref('bingx-perp:BTCUSDT'), 'BTC-USDT', '1h', { end: 1795010400000 }, 999, perp.getJson, 3_600_000), [[1795003200000, 64207.6, 64364.5, 63939.7, 64052.1, 919.4619], [1795006800000, 64052.1, 64068.2, 64020, 64040.3, 51.6417]]);
+  assert(perp.asked[0]!.startsWith('https://open-api.bingx.com/openApi/swap/v3/quote/klines?symbol=BTC-USDT&interval=1h&limit=1001&endTime=1795010400000'), 'two more than the page: asked to now, it answers short');
+  const spot = answering({ code: 0, timestamp: 1795007227322, data: [[1795006800000, 64088.46, 64099.99, 64038.19, 64049.76, 9.698609, 1795010399999, 621406.52]] });
+  assertEquals(await rows(ref('bingx-spot:BTCUSDT'), 'BTC-USDT', '1h', { start: 1795006800000, end: 1795010400000 }, 999, spot.getJson, 3_600_000), [[1795006800000, 64088.46, 64099.99, 64038.19, 64049.76, 9.698609]]);
+  const gone = answering({ code: 100204, msg: 'The maximum query range for BTC_USDT K-lines is 7 days and 0 hours.' });
+  assertEquals(await rows(ref('bingx-spot:BTCUSDT'), 'BTC-USDT', '1m', { start: 1700000000000 - 999 * MINUTE, end: 1700000000000 }, 999, gone.getJson, MINUTE), []);
+});
+
+Deno.test('BingX perpetuals: "try again later" is asked again, and past their own 5m bars are built from minutes', async () => {
+  const bar = (time: number, close: string) => ({ open: close, close, high: close, low: close, volume: '1', time });
+  const answers: unknown[] = [{ code: 100410, msg: '请稍后重试' }, { code: 0, msg: '', data: [bar(10 * MINUTE, '2')] }];
+  const asked: string[] = [];
+  const getJson = (url: string) => (asked.push(url), Promise.resolve(answers.shift() ?? { code: 0, msg: '', data: [] }));
+  const got = await rows(ref('bingx-perp:BTCUSDT'), 'BTC-USDT', '1m', { start: 10 * MINUTE, end: 10 * MINUTE }, 999, getJson, MINUTE);
+  assertEquals(got, [[10 * MINUTE, 2, 2, 2, 2, 1]]);
+  assertEquals(asked.length, 2);
+  // No 5m bars this far back: the minutes are, folded.
+  const minutes = [bar(0, '1'), bar(MINUTE, '3'), bar(5 * MINUTE, '2')];
+  const pages: unknown[] = [{ code: 0, msg: '', data: [] }, { code: 0, msg: '', data: minutes.reverse() }];
+  const old = (url: string) => Promise.resolve(pages.shift() ?? { code: 0, msg: '', data: [] });
+  assertEquals(await rows(ref('bingx-perp:BTCUSDT'), 'BTC-USDT', '5m', { start: 0, end: 5 * MINUTE }, 999, old, 5 * MINUTE), [[0, 1, 3, 1, 3, 2], [5 * MINUTE, 2, 2, 2, 2, 1]]);
+});
+
+// Frames and answers as BloFin sent them on 2026-11-27.
+Deno.test('BloFin: OKX-shaped candles in coins, asked by its own names, paged as OKX pages', async () => {
+  const bars = read('blofin-perp', [
+    { event: 'subscribe', arg: { channel: 'candle1m', instId: 'BTC-USDT' } },
+    { arg: { channel: 'candle1m', instId: 'BTC-USDT' }, data: [['1795714380000', '60463.9', '60490.3', '60463.8', '60490.1', '118.7', '0.1187', '7178.46011', '0']] },
+  ]);
+  assertEquals(bars, [['candle1m|BTC-USDT', { kind: 'kline', openTime: 1795714380000, open: 60463.9, high: 60490.3, low: 60463.8, close: 60490.1, volume: 0.1187, lastTradeId: 0, closed: false }]]);
+  const p = PROTOCOLS['blofin-perp']!();
+  assertEquals(p.topic({ kind: 'kline', symbol: 'BTC-USDT', interval: '1d' } as never, 'blofin-perp'), 'candle1D|BTC-USDT');
+  assertEquals(p.frames('subscribe', ['candle1H|BTC-USDT']), [{ op: 'subscribe', args: [{ channel: 'candle1H', instId: 'BTC-USDT' }] }]);
+  assertEquals(p.heartbeat, 'ping');
+  assertEquals(restInterval('blofin-perp', '1w'), '1w');
+  const answer = answering({ code: '0', msg: 'success', data: [['1795712400000', '60499.9', '60626.7', '60413.4', '60447.7', '36649', '36.6495', '2218516.73539', '0'], ['1795708800000', '60622.8', '60850.9', '60323.5', '60508.2', '140528', '140.5282', '8511516.77208', '1']] });
+  assertEquals(await rows(ref('blofin-perp:BTCUSDT'), 'BTC-USDT', '1h', { end: 1795712400000 }, 1440, answer.getJson, 3_600_000), [[1795708800000, 60622.8, 60850.9, 60323.5, 60508.2, 140.5282], [1795712400000, 60499.9, 60626.7, 60413.4, 60447.7, 36.6495]]);
+  assertEquals(answer.asked[0], 'https://openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT&bar=1H&limit=1440&after=1795712400001');
+});
+
+// Frames and answers as Bitunix sent them on 2026-12-02.
+Deno.test('Bitunix: a forming bar placed by the frame time, candles newest first through the relay', async () => {
+  const bars = read('bitunix-perp', [
+    { op: 'connect', ts: 1796219857979, data: { result: true } },
+    { ch: 'market_kline_1min', symbol: 'BTCUSDT', ts: 1796220154795, data: { o: '59820.8', c: '59798.1', h: '59836.9', l: '59798', b: '2.277', q: '136219.57718' } },
+    { ch: 'market_kline_60min', symbol: 'BTCUSDT', ts: 1796220154795, data: {} },
+  ]);
+  assertEquals(bars, [['market_kline_1min|BTCUSDT', { kind: 'kline', openTime: 1796220120000, open: 59820.8, high: 59836.9, low: 59798, close: 59798.1, volume: 2.277, lastTradeId: 0, closed: false }]]);
+  const p = PROTOCOLS['bitunix-perp']!();
+  assertEquals(p.topic({ kind: 'kline', symbol: 'BTCUSDT', interval: '1d' } as never, 'bitunix-perp'), 'market_kline_1day|BTCUSDT');
+  assertEquals(p.frames('subscribe', ['market_kline_1week|BTCUSDT']), [{ op: 'subscribe', args: [{ symbol: 'BTCUSDT', ch: 'market_kline_1week' }] }]);
+  assertEquals(bitunixOpen('1w', Date.UTC(2026, 11, 2, 14)), Date.UTC(2026, 10, 30), 'a week starts on Monday');
+  assertEquals(bitunixOpen('1M', Date.UTC(2026, 11, 2, 14)), Date.UTC(2026, 11, 1));
+  assertEquals(bitunixOpen('4h', Date.UTC(2026, 11, 2, 14, 3)), Date.UTC(2026, 11, 2, 12));
+  assertEquals(restInterval('bitunix-perp', '2h'), '1h', 'its 2h stream sends hourly bars, so 2h is folded');
+  const answer = answering({ code: 0, data: [{ open: '59823.2', high: '59825.6', low: '59789.3', close: '59822.3', quoteVol: '357965.23587', baseVol: '5.9859', time: '1796219700000' }, { open: '59846.1', high: '59846.1', low: '59812', close: '59823.2', quoteVol: '417706.5117', baseVol: '6.9822', time: '1796219640000' }], msg: 'Success' });
+  assertEquals(await rows(ref('bitunix-perp:BTCUSDT'), 'BTCUSDT', '1m', { end: 1796219700000 }, 200, answer.getJson, 60_000), [[1796219640000, 59846.1, 59846.1, 59812, 59823.2, 6.9822], [1796219700000, 59823.2, 59825.6, 59789.3, 59822.3, 5.9859]]);
+  assertEquals(answer.asked[0], 'https://fapi.bitunix.com/api/v1/futures/market/kline?symbol=BTCUSDT&interval=1m&limit=200&endTime=1796219700000');
 });

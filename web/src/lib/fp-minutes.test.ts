@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
 import { foldMinutes } from './footprint.ts';
-import { cover, coveredMs, gaps, levelFor, MinuteBook, MINUTE, pack, readAggTrades, toMinute, trimSpans, unpack } from './fp-minutes.ts';
+import { cover, coveredMs, gaps, LargeOrders, levelFor, MinuteBook, MINUTE, pack, readAggTrades, toMinute, trimSpans, unpack } from './fp-minutes.ts';
 
 Deno.test('a market is recorded a hundred-thousandth of its price apart, no finer than its decimals', () => {
   assertEquals(levelFor(80_000, 1), 0.5, 'BTC: 0.8 rounds down to half a dollar');
@@ -20,6 +23,22 @@ Deno.test('trades land in their minute and level, bought and sold apart, and a r
   const done = book.take(11 * MINUTE);
   assertEquals(done.map(([at, l]) => [at, [...l]]), [[10 * MINUTE, [[100, [2, 0]], [101, [0, 1]]]]]);
   assertEquals([...book.minutes.keys()], [11 * MINUTE], 'the minute still going stays');
+});
+
+Deno.test('an order is as large as all its trades of one time and side, and is given on once it is over', () => {
+  const given: [number, number, number, boolean][] = [];
+  const orders = new LargeOrders(1_000, (...trade) => given.push(trade));
+  orders.add(5, 100, 6, true);
+  orders.add(5, 100, 9, false);
+  orders.add(5, 101, 4, true);
+  assertEquals(given, [], 'more of it may come');
+  orders.add(6, 100, 10, false);
+  assertEquals(given, [[5, 100, 6, true], [5, 101, 4, true]], 'bought 1,004 dollars in two trades; the 900 sold are left out');
+  orders.add(4, 100, 50, true);
+  orders.add(4, 100, 1, true);
+  assertEquals(given.slice(2), [[4, 100, 50, true]], 'one come late is an order of its own');
+  orders.add(7, 100, 1, true);
+  assertEquals(given.slice(3), [[6, 100, 10, false]], 'the least itself counts');
 });
 
 Deno.test('levels pack into twelve bytes each and back', () => {

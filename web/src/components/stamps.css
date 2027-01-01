@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+/* The emoji picker, and a chart table's cells (Stamps, TableGrid). */
+.emojis { max-width: 380px; }
+.emojis .tab-strip { flex: none; display: flex; }
+.emojis .tab-strip > button { flex: 1; justify-content: center; min-width: 0; padding: 8px 0; font-size: 1rem; line-height: 1.2; text-align: center; text-box: normal; }
+.emojis-name { flex: none; padding: 10px 12px 6px; color: var(--dim); font-size: .6875rem; }
+.emojis-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); align-content: start; gap: 2px; height: 300px; padding: 0 8px 8px; overflow-y: auto; overscroll-behavior: contain; }
+.emojis-grid button { height: 38px; border-radius: 4px; font-size: 1.375rem; line-height: 1; text-box: normal; }
+.emojis-grid button:hover, .emojis-grid button:focus-visible { background: var(--surface-3); }
+
+.cellgrid-body { padding: 10px; overflow-y: auto; }
+.cellgrid-cells { display: grid; gap: 1px; max-height: 44vh; padding: 1px; overflow: auto; background: var(--border); }
+.cellgrid-cells input { width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 0; outline: 0; background: var(--surface-2); color: var(--text); font: inherit; font-size: .75rem; }
+.cellgrid-cells input:focus { background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--primary); }
+.cellgrid-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cellgrid-acts .dbtn:disabled { opacity: 0.4; }
+
+/* The box dragged over a chart to zoom in on it (ZoomBox). */
+.zoombox { position: absolute; z-index: 5; cursor: crosshair; touch-action: none; }
+.zoombox > div { position: absolute; border: 1px solid var(--primary); background: color-mix(in oklab, var(--primary) 14%, transparent); pointer-events: none; }

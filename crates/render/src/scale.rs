@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Time and price scales.
 
 use tradoor_core::num::Within;
@@ -58,7 +61,14 @@ impl TimeScale {
 
     /// The column at a bar edge.
     pub fn edge_column(&self, edge: f64) -> f64 {
-        through(&self.warp, edge, |k| k.0, |k| k.1)
+        if self.warp.is_empty() {
+            return edge;
+        }
+        // With a knot a bar, as volume candles have, a bar's is the one of its own number: a frame asks for thousands.
+        match self.warp.get(edge as usize..).and_then(|k| k.first_chunk()) {
+            Some([a, b]) if a.0 <= edge && edge < b.0 && b.0 - a.0 == 1.0 => a.1 + (edge - a.0) * (b.1 - a.1),
+            _ => through(&self.warp, edge, |k| k.0, |k| k.1),
+        }
     }
 
     /// The bar edge at a column.
@@ -86,7 +96,13 @@ impl TimeScale {
 
     /// The x of a bar's centre.
     pub fn x(&self, logical: f64) -> f64 {
-        self.column_x(self.column(logical))
+        self.xs()(logical)
+    }
+
+    /// `x` of many bars: what they have in common is worked out once.
+    pub fn xs(&self) -> impl Fn(f64) -> f64 + '_ {
+        let (right, plain) = (self.right_column(), self.warp.is_empty());
+        move |logical| self.width - (right - if plain { logical } else { self.column(logical) } + 0.5) * self.bar_spacing
     }
 
     /// The x of a bar edge: where bar `edge` starts.
@@ -124,7 +140,8 @@ impl TimeScale {
         self.clamp();
     }
 
-    /// At least a few columns always stay on screen, at either end.
+    /// At least a few columns always stay on screen, at either end: three, and ten
+    /// pixels of them where many stand on one.
     pub fn clamp(&mut self) {
         if self.width <= 0.0 || self.bars == 0 {
             return;
@@ -133,7 +150,7 @@ impl TimeScale {
         let total = self.total_columns();
         // Half the plot when fewer than six columns fit, or a close zoom would push
         // the newest bars off screen to honour the three.
-        let keep = 3.0f64.min(total).min(visible / 2.0);
+        let keep = (10.0 / self.bar_spacing).max(3.0).min(total).min(visible / 2.0);
         let max = visible - keep;
         let min = -total + keep;
         self.right_offset = self.right_offset.within(min.min(max), max.max(min));
@@ -172,9 +189,14 @@ impl TimeScale {
         let right = self.logical(self.width);
         self.warp = warp;
         if self.width > 0.0 && self.bar_spacing > 0.0 && right.is_finite() {
-            self.right_offset = self.column(right) - 0.5 - self.column(self.bars as f64 - 1.0);
+            self.right_offset = self.offset_at(right);
             self.clamp();
         }
+    }
+
+    /// The right offset that has the bar `right`, or a place between two, at the plot's right edge.
+    pub fn offset_at(&self, right: f64) -> f64 {
+        self.column(right) - 0.5 - self.column(self.bars as f64 - 1.0)
     }
 }
 
@@ -202,11 +224,13 @@ pub struct PriceScale {
     pub margins: (f64, f64),
     /// Transformed (min, max).
     pub range: (f64, f64),
+    /// Upside down: the lowest price at the top.
+    pub invert: bool,
 }
 
 impl PriceScale {
     pub fn new(mode: ScaleMode, top: f64, height: f64, margins: (f64, f64)) -> Self {
-        Self { mode, top, height, margins, range: (0.0, 1.0) }
+        Self { mode, top, height, margins, range: (0.0, 1.0), invert: false }
     }
 
     pub fn transform(&self, price: f64) -> f64 {
@@ -229,7 +253,7 @@ impl PriceScale {
             return;
         }
         let (mut lo, mut hi) = (self.transform(min), self.transform(max));
-        if hi - lo < 1e-12 {
+        if hi - lo < 1e-15 {
             let pad = if lo == 0.0 { 1.0 } else { lo.abs() * 0.01 };
             lo -= pad;
             hi += pad;
@@ -243,35 +267,52 @@ impl PriceScale {
     }
 
     pub fn y(&self, price: f64) -> f64 {
+        self.ys()(price)
+    }
+
+    /// `y` of many prices: what they have in common is worked out once.
+    pub fn ys(self) -> impl Fn(f64) -> f64 {
         let (top, h) = self.inner();
         let (lo, hi) = self.range;
-        top + (hi - self.transform(price)) / (hi - lo) * h
+        let (from, each) = if self.invert { (lo, h / (hi - lo)) } else { (hi, h / (lo - hi)) };
+        move |price| top + (self.transform(price) - from) * each
     }
 
     pub fn price(&self, y: f64) -> f64 {
         let (top, h) = self.inner();
         let (lo, hi) = self.range;
-        self.untransform(hi - (y - top) / h * (hi - lo))
+        let d = (y - top) / h * (hi - lo);
+        self.untransform(if self.invert { lo + d } else { hi - d })
     }
 
     /// Move the range `dy` pixels, the way dragging paper moves what is on it:
     /// dragging down brings higher prices into view.
     pub fn pan(&mut self, dy: f64) {
         let (lo, hi) = self.range;
-        let shift = dy / self.inner().1 * (hi - lo);
+        let shift = (if self.invert { -dy } else { dy }) / self.inner().1 * (hi - lo);
         if shift.is_finite() {
             self.range = (lo + shift, hi + shift);
         }
     }
 
-    /// Stretch or squeeze the range around its centre, keeping its span (in
-    /// transformed units) within `[min_span, max_span]`.
-    pub fn zoom(&mut self, factor: f64, min_span: f64, max_span: f64) {
+    /// What stands between two heights fills the axis, its margins too.
+    pub fn fill(&mut self, top: f64, bottom: f64) {
+        let (a, b) = (self.transform(self.price(top)), self.transform(self.price(bottom)));
+        let (mt, mb) = self.margins;
+        let (a, b) = (a - (a - b) * mt, b + (a - b) * mb);
+        self.range = (a.min(b), a.max(b));
+    }
+
+    /// Stretch or squeeze the range around its centre, or the price at height `at`,
+    /// keeping its span (in transformed units) within `[min_span, max_span]`.
+    pub fn zoom(&mut self, factor: f64, min_span: f64, max_span: f64, at: Option<f64>) {
         let (lo, hi) = self.range;
         let span = ((hi - lo) * factor).within(min_span, max_span.max(min_span));
-        let mid = (lo + hi) / 2.0;
-        if span.is_finite() && span > 0.0 {
-            self.range = (mid - span / 2.0, mid + span / 2.0);
+        // The share of the range below the point that holds still.
+        let share = at.map_or(0.5, |y| (self.transform(self.price(y)) - lo) / (hi - lo));
+        let from = lo + (hi - lo - span) * share;
+        if span.is_finite() && span > 0.0 && from.is_finite() {
+            self.range = (from, from + span);
         }
     }
 }
@@ -326,6 +367,19 @@ mod tests {
     /// Ten bars squeezed into two columns, the rest a column each.
     fn warped() -> TimeScale {
         TimeScale { warp: vec![(100.0, 100.0), (110.0, 102.0)], ..scale() }
+    }
+
+    #[test]
+    fn zoomed_far_out_a_scroll_leaves_bars_that_can_be_seen() {
+        let mut t = scale();
+        (t.min_spacing, t.bars) = (0.02, 5_000);
+        t.zoom_at(t.width, 1e-6);
+        assert_eq!(t.bar_spacing, 0.02);
+        for (far, seen) in [(1e9, t.width - 10.0), (-1e9, 10.0)] {
+            t.pan(far);
+            let x = if far > 0.0 { t.x(-0.5) } else { t.x(4_999.5) };
+            assert!((x - seen).abs() < 0.1, "{x}, not {seen}");
+        }
     }
 
     #[test]

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * How a chart's studies and layers draw, where the reader changed it. By
  * `owner/plot` — a study's id or a layer's, and one of its plots — either
@@ -13,7 +16,7 @@ export interface PlotStyle {
   /** Empty is the study's own. */
   width: string;
   off: boolean;
-  /** `0` solid, `1` dashed, `2` dotted; empty is the study's own. */
+  /** `0` solid, `1` dashed, `2` dotted, `3` steps, `5` with the ground under it shaded; empty is the study's own. */
   pattern: string;
 }
 
@@ -46,7 +49,7 @@ export function numberOf(styles: StudyStyles | undefined, owner: string, key: st
 
 export function withNumber(styles: StudyStyles | undefined, owner: string, key: string, value: number, fallback: number): StudyStyles {
   const next = { ...styles };
-  if (value === fallback) delete next[at(owner, key)];
+  if (value === fallback || Number.isNaN(value)) delete next[at(owner, key)];
   else next[at(owner, key)] = String(value);
   return next;
 }
@@ -67,8 +70,10 @@ export const serializeStyles = (styles: StudyStyles | undefined): string =>
     .map(([key, value]) => `${key}=${value}`)
     .join(';');
 
-const KEY = /^[a-z0-9.:]{1,40}\/[A-Za-z0-9]{1,20}$/;
-const VALUE = /^[#0-9a-fA-F.,]{0,32}$/;
+// A Frost Script's owner is `fx-<id>:<inputs…>`: a dash, and room for a few long inputs (a date is 13 digits).
+const KEY = /^[a-z0-9.:-]{1,160}\/[A-Za-z0-9]{1,20}$/;
+// A number may be below zero, or as small as 1e-9.
+const VALUE = /^[#0-9a-fA-F.,-]{0,32}$/;
 
 /** A stored chart's styles, with what cannot be one left out. */
 export function readStyles(raw: unknown): StudyStyles {
@@ -88,6 +93,31 @@ const unlisted = (list: string, item: string): string => splitList(list).filter(
 /** A built-in layer taken off a chart: hidden, so nothing draws it, with no legend row, and its settings forgotten as a removed study's are. */
 export function withoutLayer(panel: { hidden: string; removed: string; studyStyles?: StudyStyles }, layer: string): { hidden: string; removed: string; studyStyles: StudyStyles } {
   return { hidden: listed(panel.hidden, layer), removed: listed(panel.removed, layer), studyStyles: dropOwner(panel.studyStyles, layer) };
+}
+
+/** What a chart keeps about its indicators: all an undo of taking them off needs. */
+export interface Indicators {
+  studies: string;
+  hidden: string;
+  removed: string;
+  studyStyles: StudyStyles;
+}
+
+export const indicatorsOf = (panel: Omit<Indicators, 'studyStyles'> & { studyStyles?: StudyStyles }): Indicators => ({ studies: panel.studies, hidden: panel.hidden, removed: panel.removed, studyStyles: { ...panel.studyStyles } });
+
+/**
+ * The change `from` → `to` made on a chart as it is now: what it added comes in, what it
+ * took goes out, and an indicator added or restyled since is left as it is.
+ */
+export function changeIndicators(now: Indicators, from: Indicators, to: Indicators): Indicators {
+  const list = (key: 'studies' | 'hidden' | 'removed'): string => {
+    const [n, f, t] = [splitList(now[key]), splitList(from[key]), splitList(to[key])];
+    return [...t.filter((x) => n.includes(x) || !f.includes(x)), ...n.filter((x) => !t.includes(x) && !f.includes(x))].join(',');
+  };
+  const styles = { ...now.studyStyles };
+  for (const key of Object.keys(from.studyStyles)) if (!(key in to.studyStyles)) delete styles[key];
+  for (const [key, value] of Object.entries(to.studyStyles)) if (!(key in from.studyStyles)) styles[key] ??= value;
+  return { studies: list('studies'), hidden: list('hidden'), removed: list('removed'), studyStyles: styles };
 }
 
 /** A built-in layer back on a chart, and drawn. */

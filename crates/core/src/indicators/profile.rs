@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Market / volume profile: VAH, VAL, POC for one session.
 //!
 //! Reconstructed from OHLCV candles by spreading each candle across the price
@@ -14,15 +17,6 @@ pub enum ProfileBasis {
     Volume,
     /// Each candle contributes one unit per bucket it touches — time at price.
     Tpo,
-}
-
-impl ProfileBasis {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Volume => "volume",
-            Self::Tpo => "tpo",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,19 +104,26 @@ fn add_candle(buckets: &mut [f64], candle: &Candle, low: f64, bucket_size: f64, 
     let bins = buckets.len();
     let lo = candle.low.max(low);
     let hi = candle.high.min(low + bins as f64 * bucket_size);
-    let index = |price: f64| ((price - low) / bucket_size).floor().within(0.0, (bins - 1) as f64) as usize;
-    let (first, last) = (index(lo), index(hi));
-
     if basis == ProfileBasis::Tpo {
+        let index = |price: f64| ((price - low) / bucket_size).floor().within(0.0, (bins - 1) as f64) as usize;
+        let (first, last) = (index(lo), index(hi));
         for b in &mut buckets[first..=last] {
             *b += 1.0;
         }
         return;
     }
-    let weight = candle.volume;
+    spread(buckets, lo, hi, candle.volume, low, bucket_size);
+}
+
+/// `weight` over the buckets `lo..hi` covers, in proportion to how much of it falls in
+/// each: the price range clipped to the profile already. The buckets start at `low`.
+pub fn spread(buckets: &mut [f64], lo: f64, hi: f64, weight: f64, low: f64, bucket_size: f64) {
     if !(weight > 0.0) {
         return;
     }
+    let bins = buckets.len();
+    let index = |price: f64| ((price - low) / bucket_size).floor().within(0.0, (bins - 1) as f64) as usize;
+    let (first, last) = (index(lo), index(hi));
     let span = hi - lo;
     if span <= 0.0 || first == last {
         buckets[first] += weight;
@@ -221,7 +222,7 @@ pub fn session_start_back(ts: i64, session: ChartTimeframe, back: usize) -> i64 
     start
 }
 
-fn arg_max(values: &[f64]) -> usize {
+pub fn arg_max(values: &[f64]) -> usize {
     let mut best = 0;
     for (i, v) in values.iter().enumerate().skip(1) {
         if *v > values[best] {

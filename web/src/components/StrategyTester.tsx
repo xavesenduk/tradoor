@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The strategy tester, under a chart: a strategy backtested over the chart's
  * bars in a worker of its own (lib/backtest-live), again as each bar closes, and
@@ -6,7 +9,8 @@
  * the exchange's bars; nothing about the strategy leaves it but a link the
  * reader chooses to share. Loaded the first time a chart opens it.
  */
-import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
+import { createMemo, createSignal, For, lazy, Match, onCleanup, Show, Switch } from 'solid-js';
+import { pointerDrag } from '../lib/drag';
 import type { PoolData } from '../engine/backtest-worker';
 import type { BacktestResult, StrategyRun } from '../engine/protocol';
 import { barOf, money, pct, ratio, REASONS, shareOf, span, statsOf, tradesCsv, tradesOf, venueFees, type Stats, type TradeRow } from '../lib/backtest';
@@ -20,7 +24,8 @@ import { BacktestCharts } from './BacktestCharts';
 import { BacktestLab } from './BacktestLab';
 import { BacktestSetup } from './BacktestSetup';
 import './strategy-tester.css';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
+import { Tabs } from './controls';
 
 export interface TesterProps {
   sid: string;
@@ -44,6 +49,9 @@ export interface TesterProps {
   beside: boolean;
 }
 
+/** Live trading of the strategy: in the order system, loaded only when opened. */
+const StrategyLive = lazy(() => import('../trade/StrategyLive').then((m) => ({ default: m.StrategyLive })));
+
 const TABS: { id: string; label: string }[] = [
   { id: 'summary', label: 'Summary' },
   { id: 'trades', label: 'Trades' },
@@ -59,6 +67,7 @@ const tone = (v: number) => (v > 0 ? 'bull' : v < 0 ? 'bear' : '');
 const when = (ms: number) => (Number.isFinite(ms) ? formatAlertTime(ms) : '—');
 
 export function StrategyTester(props: TesterProps) {
+  const [liveOpen, setLiveOpen] = createSignal(false);
   const ok = (): Ok | null => (props.result?.ok ? props.result : null);
   const failed = () => (props.result && !props.result.ok ? props.result : null);
   const rows = createMemo(() => {
@@ -80,11 +89,8 @@ export function StrategyTester(props: TesterProps) {
     if (props.beside) props.onChange({ width: Math.round(Math.min(window.innerWidth * 0.7, Math.max(300, startW + startX - e.clientX))) });
     else props.onChange({ height: Math.round(Math.min(window.innerHeight * 0.85, Math.max(140, startH + startY - e.clientY))) });
   };
-  const stop = () => {
-    window.removeEventListener('pointermove', drag);
-    window.removeEventListener('pointerup', stop);
-  };
-  onCleanup(stop);
+  let stop = () => {};
+  onCleanup(() => stop());
 
   const share = async () => {
     const s = props.state;
@@ -100,8 +106,8 @@ export function StrategyTester(props: TesterProps) {
   const next = () => {
     const r = ok();
     if (!r || r.next === 0) return null;
-    const at = Number.isFinite(r.nextLimit) && r.next !== 2 ? ` · limit ${r.nextLimit.toFixed(props.precision)}` : '';
-    return r.next === 1 ? `Next open: long${at}` : r.next === -1 ? `Next open: short${at}` : 'Next open: exit';
+    const at = Number.isFinite(r.nextLimit) && r.next !== 2 ? ` · ${tlf('limit {0}', r.nextLimit.toFixed(props.precision))}` : '';
+    return r.next === 1 ? tlf('Next open: long{0}', at) : r.next === -1 ? tlf('Next open: short{0}', at) : tl('Next open: exit');
   };
 
   return (
@@ -115,8 +121,7 @@ export function StrategyTester(props: TesterProps) {
           startH = props.state.height;
           startX = e.clientX;
           startW = props.state.width;
-          window.addEventListener('pointermove', drag);
-          window.addEventListener('pointerup', stop);
+          stop = pointerDrag(drag);
         }}
       />
       <header class="bt-head">
@@ -125,48 +130,46 @@ export function StrategyTester(props: TesterProps) {
           {tl('Strategy tester')}
         </span>
         <span class="bt-kpis num">
-          <Show when={stats()} fallback={<span class="dim">{failed() ? '' : !props.run ? 'No strategy yet' : props.result === null ? 'Working it out…' : 'No bars yet'}</span>}>
+          <Show when={stats()} fallback={<span class="dim">{failed() ? '' : !props.run ? tl('No strategy yet') : props.result === null ? tl('Working it out…') : tl('No bars yet')}</span>}>
             {(s) => (
               <>
                 <span class={tone(s().net)}>{pct(s().netPct)}</span>
                 <span data-tip="The deepest fall of the equity from a high">DD {pct(-s().maxDdPct)}</span>
                 <span data-tip="What the winners made over what the losers lost">PF {ratio(s().profitFactor)}</span>
-                <span>{s().closed === 0 && s().trades > 0 ? '1 open trade' : `${s().closed} ${s().closed === 1 ? 'trade' : 'trades'}${s().trades > s().closed ? ' · 1 open' : ''}`}</span>
+                <span>{s().closed === 0 && s().trades > 0 ? tl('1 open trade') : `${s().closed} ${s().closed === 1 ? 'trade' : 'trades'}${s().trades > s().closed ? ' · 1 open' : ''}`}</span>
                 <span class="bt-wide">{tl('Win')} {pct(s().winRate, false)}</span>
               </>
             )}
           </Show>
-          <Show when={failed()}>{(f) => <span class="warn">▲ {f().line > 0 ? `Line ${f().line}: ` : ''}{f().message}</span>}</Show>
+          <Show when={failed()}>{(f) => <span class="warn">▲ {f().line > 0 ? tlf('Line {0}: ', f().line) : ''}{f().message}</span>}</Show>
           <Show when={next()}>{(n) => <span class="badge">{n()}</span>}</Show>
         </span>
         <span class="spacer" />
-        <button class="iconbtn" classList={{ on: props.state.draw }} aria-label={props.state.draw ? 'Hide the trades on the chart' : 'Show the trades on the chart'} data-tip={props.state.draw ? 'Trades drawn on the chart · click to hide' : 'Trades hidden · click to draw them'} onClick={() => props.onChange({ draw: !props.state.draw })}>
+        <button class="iconbtn" classList={{ on: props.state.draw }} aria-label={props.state.draw ? tl('Hide the trades on the chart') : tl('Show the trades on the chart')} data-tip={props.state.draw ? 'Trades drawn on the chart · click to hide' : 'Trades hidden · click to draw them'} onClick={() => props.onChange({ draw: !props.state.draw })}>
           <Icon name={props.state.draw ? 'eye' : 'eyeOff'} size={13} />
         </button>
         <button class="iconbtn" classList={{ on: props.state.alerts }} aria-label={tl('Notify on the strategy\'s orders')} data-tip={props.state.alerts ? 'A notice whenever a bar closes with an order, while tradoor is open · click to stop' : 'Tell me when a bar closes with an order, while tradoor is open'} onClick={() => void toggleAlerts(props)}>
           <Icon name="alarm" size={13} />
         </button>
+        <button class="tb bt-live" classList={{ on: liveOpen() }} data-tip="Trade this strategy on an account as its bars close" onClick={() => setLiveOpen(!liveOpen())}>
+          {tl('Live')}
+        </button>
         <Show when={!mobile()}>
-          <button class="iconbtn" aria-label={props.beside ? 'Put the tester under the chart' : 'Put the tester beside the chart'} data-tip={props.beside ? 'Under the chart' : 'Beside the chart: the chart and the settings side by side'} onClick={() => props.onChange({ dock: props.beside ? 'bottom' : 'right' })}>
+          <button class="iconbtn" aria-label={props.beside ? tl('Put the tester under the chart') : tl('Put the tester beside the chart')} data-tip={props.beside ? 'Under the chart' : 'Beside the chart: the chart and the settings side by side'} onClick={() => props.onChange({ dock: props.beside ? 'bottom' : 'right' })}>
             <Icon name={props.beside ? 'splitDown' : 'splitRight'} size={13} />
           </button>
         </Show>
         <button class="iconbtn" aria-label={tl('Copy a link to this strategy')} data-tip="Copy a link: this strategy and account, for anyone to test in their own browser" onClick={() => void share()}>
           <Icon name="link" size={13} />
         </button>
-        <button class="iconbtn" aria-label={tl('Close the strategy tester')} data-tip="Close the tester — the strategy is kept" onClick={() => props.onClose()}>
+        <button class="iconbtn" aria-label={tl('Close the strategy tester')} data-tip={props.state.draw ? 'Close the tester · its signals stay on the chart, the bin in its legend row takes them off' : 'Close the tester — the strategy is kept'} onClick={() => props.onClose()}>
           <Icon name="close" size={13} />
         </button>
       </header>
-      <nav class="bt-tabs" role="tablist">
-        <For each={TABS}>
-          {(t) => (
-            <button role="tab" aria-selected={props.state.tab === t.id} classList={{ on: props.state.tab === t.id }} onClick={() => props.onChange({ tab: t.id })}>
-              {tl(t.label)}
-            </button>
-          )}
-        </For>
-      </nav>
+      <Show when={liveOpen()}>
+        <StrategyLive market={props.market} timeframe={props.timeframe} onOn={() => !props.state.alerts && props.onChange({ alerts: true })} />
+      </Show>
+      <Tabs class="bt-tabs" items={TABS.map((t) => ({ id: t.id, label: tl(t.label) }))} value={props.state.tab} onChange={(tab) => props.onChange({ tab })} />
       <div class="bt-body">
         <Switch>
           <Match when={props.state.tab === 'strategy'}>
@@ -177,7 +180,7 @@ export function StrategyTester(props: TesterProps) {
           </Match>
           <Match when={!props.run}>
             <p class="bt-empty">
-              {tl('Nothing to test yet:')} {props.state.source === 'script' ? 'choose one of the library’s strategies' : props.state.source === 'code' ? 'write a strategy, or start from an example' : 'add a condition to enter on'}.{' '}
+              {tl('Nothing to test yet:')} {props.state.source === 'script' ? tl('choose one of the library’s strategies') : props.state.source === 'code' ? tl('write a strategy, or start from an example') : tl('add a condition to enter on')}.{' '}
               <button class="linkbtn" onClick={() => props.onChange({ tab: 'strategy' })}>
                 {tl('Open the strategy')}
               </button>
@@ -185,10 +188,10 @@ export function StrategyTester(props: TesterProps) {
           </Match>
           <Match when={!ok()}>
             <p class="bt-empty">
-              <Show when={failed()} fallback={props.result === null ? 'Working it out on the chart’s bars…' : 'No result yet.'}>
+              <Show when={failed()} fallback={tl(props.result === null ? 'Working it out on the chart’s bars…' : 'No result yet.')}>
                 {(f) => (
                   <>
-                    {tl('The strategy does not run:')} {f().line > 0 ? `line ${f().line}, column ${f().col}: ` : ''}
+                    {tl('The strategy does not run:')} {f().line > 0 ? tlf('line {0}, column {1}: ', f().line, f().col) : ''}
                     {f().message}.{' '}
                     <button class="linkbtn" onClick={() => props.onChange({ tab: 'strategy' })}>
                       {tl('Open the strategy')}
@@ -246,20 +249,20 @@ function Figures(props: { s: Stats }) {
   return (
     <div class="bt-figs">
       <Figure label="Net profit" value={money(s().net)} sub={pct(s().netPct)} tone={tone(s().net)} />
-      <Figure label="Buy and hold" value={pct(s().buyHoldPct)} sub="the coin itself" tone={tone(s().buyHoldPct)} tip="What holding the coin from the first bar to the last made" />
-      <Figure label="Max drawdown" value={pct(-s().maxDdPct)} sub={`${money(-s().maxDd)} · longest ${span(s().ddLongest)}`} tone="bear" tip="The deepest fall of the equity from a high, and the longest it stayed under one" />
+      <Figure label="Buy and hold" value={pct(s().buyHoldPct)} sub={tl('the coin itself')} tone={tone(s().buyHoldPct)} tip="What holding the coin from the first bar to the last made" />
+      <Figure label="Max drawdown" value={pct(-s().maxDdPct)} sub={tlf('{0} · longest {1}', money(-s().maxDd), span(s().ddLongest))} tone="bear" tip="The deepest fall of the equity from a high, and the longest it stayed under one" />
       <Figure label="Profit factor" value={ratio(s().profitFactor)} sub={`${money(s().grossProfit)} / ${money(-s().grossLoss)}`} tip="What the winners made over what the losers lost: above 1 made money" />
-      <Figure label="Win rate" value={pct(s().winRate, false)} sub={`${s().wins} won · ${s().losses} lost`} />
-      <Figure label="Expectancy" value={money(s().expectancy)} sub={`${pct(s().expectancyPct)} a trade${Number.isFinite(s().avgR) ? ` · ${ratio(s().avgR)}R` : ''}`} tone={tone(s().expectancy)} tip="What a trade made on average, after its costs" />
+      <Figure label="Win rate" value={pct(s().winRate, false)} sub={tlf('{0} won · {1} lost', s().wins, s().losses)} />
+      <Figure label="Expectancy" value={money(s().expectancy)} sub={`${tlf('{0} a trade', pct(s().expectancyPct))}${Number.isFinite(s().avgR) ? ` · ${ratio(s().avgR)}R` : ''}`} tone={tone(s().expectancy)} tip="What a trade made on average, after its costs" />
       <Figure label="Sharpe" value={ratio(s().sharpe)} sub={`Sortino ${ratio(s().sortino)}`} tip="The equity's daily return over its spread, a year of 365 days; Sortino counts only the falls" />
-      <Figure label="CAGR" value={pct(s().cagr)} sub={`recovery ${ratio(s().recovery)}`} tone={tone(s().cagr)} tip="The yearly growth the result comes to; recovery is the net profit over the deepest drawdown" />
-      <Figure label="Trades" value={String(s().trades)} sub={`${s().longs} long ${pct(s().longWinRate, false)} · ${s().shorts} short ${pct(s().shortWinRate, false)}`} tip="Closed longs and shorts, and how many of each won" />
-      <Figure label="Avg win / loss" value={`${money(s().avgWin)} / ${money(s().avgLoss)}`} sub={`payoff ${ratio(s().payoff)}`} />
-      <Figure label="Largest" value={`${money(s().largestWin)} / ${money(s().largestLoss)}`} sub={`streaks ${s().winStreak} won · ${s().lossStreak} lost`} />
-      <Figure label="In the market" value={pct(s().exposure, false)} sub={`${ratio(s().avgBars, 1)} bars a trade`} />
-      <Figure label="Costs" value={money(-s().fees - s().funding)} sub={`fees ${money(-s().fees)} · funding ${money(-s().funding)}`} tone="bear" tip="Fees paid, and funding paid (or taken where it was positive for the position)" />
+      <Figure label="CAGR" value={pct(s().cagr)} sub={tlf('recovery {0}', ratio(s().recovery))} tone={tone(s().cagr)} tip="The yearly growth the result comes to; recovery is the net profit over the deepest drawdown" />
+      <Figure label="Trades" value={String(s().trades)} sub={tlf('{0} long {1} · {2} short {3}', s().longs, pct(s().longWinRate, false), s().shorts, pct(s().shortWinRate, false))} tip="Closed longs and shorts, and how many of each won" />
+      <Figure label="Avg win / loss" value={`${money(s().avgWin)} / ${money(s().avgLoss)}`} sub={tlf('payoff {0}', ratio(s().payoff))} />
+      <Figure label="Largest" value={`${money(s().largestWin)} / ${money(s().largestLoss)}`} sub={tlf('streaks {0} won · {1} lost', s().winStreak, s().lossStreak)} />
+      <Figure label="In the market" value={pct(s().exposure, false)} sub={tlf('{0} bars a trade', ratio(s().avgBars, 1))} />
+      <Figure label="Costs" value={money(-s().fees - s().funding)} sub={tlf('fees {0} · funding {1}', money(-s().fees), money(-s().funding))} tone="bear" tip="Fees paid, and funding paid (or taken where it was positive for the position)" />
       <Show when={s().liquidations > 0}>
-        <Figure label="Liquidated" value={String(s().liquidations)} sub="the whole margin lost each time" tone="bear" />
+        <Figure label="Liquidated" value={String(s().liquidations)} sub={tl('the whole margin lost each time')} tone="bear" />
       </Show>
     </div>
   );
@@ -335,35 +338,35 @@ function Summary(props: TesterProps & { result: Ok; rows: TradeRow[]; stats: Sta
       <ul class="bt-notes dim">
         <li>
           {r().time.length.toLocaleString('en-US')} {tl('bars of')} {props.timeframe}, {when(first())} {tl('to')} {when(last())}
-          {props.state.settings.since > 0 ? ` · trades from ${when(props.state.settings.since)}` : props.state.settings.days > 0 ? ` · trades from the last ${props.state.settings.days} days` : props.state.settings.days < 0 ? (props.exhausted ? ' · the market’s whole history' : props.loading ? ' · reading back to the market’s first bar…' : ` · as far back as tradoor reads on ${props.timeframe}: a 4-hour or daily chart reaches further`) : ''}
-          {r().time.length >= 100_000 ? ' · 100,000 bars a test at most: the newest' : ''}
-          {props.loading ? ' · loading more…' : ''}
+          {props.state.settings.since > 0 ? tlf(' · trades from {0}', when(props.state.settings.since)) : props.state.settings.days > 0 ? tlf(' · trades from the last {0} days', props.state.settings.days) : props.state.settings.days < 0 ? (props.exhausted ? tl(' · the market’s whole history') : props.loading ? tl(' · reading back to the market’s first bar…') : tlf(' · as far back as tradoor reads on {0}: a 4-hour or daily chart reaches further', props.timeframe)) : ''}
+          {r().time.length >= 100_000 ? tl(' · 100,000 bars a test at most: the newest') : ''}
+          {props.loading ? tl(' · loading more…') : ''}
         </li>
         <li>
-          {props.state.settings.fill === 'close' ? 'Filled at the close of the bar an order is given on' : 'Filled at the next bar’s open, never on the bar that gave the order'} {tl('· fees')} {fees()[0]}{tl('% taker,')} {fees()[1]}{tl('% maker')}{props.state.settings.autoFees ? ` (${symbolOf(props.market)}’s exchange, first tier)` : ''} {tl('· slippage')} {props.state.settings.slippage}%
+          {props.state.settings.fill === 'close' ? tl('Filled at the close of the bar an order is given on') : tl('Filled at the next bar’s open, never on the bar that gave the order')} {tl('· fees')} {fees()[0]}{tl('% taker,')} {fees()[1]}{tl('% maker')}{props.state.settings.autoFees ? tlf(' ({0}’s exchange, first tier)', symbolOf(props.market)) : ''} {tl('· slippage')} {props.state.settings.slippage}%
         </li>
         <li>
-          <Show when={r().inner} fallback={props.state.settings.magnify ? `No shorter timeframe to look inside ${props.timeframe} bars: a bar that reached both a stop and a target is taken as stopped` : 'A bar that reached both a stop and a target is taken as stopped'}>
-            {r().magnified > 0 || r().ambiguous > 0 ? `${r().magnified} bars that reached both a stop and a target read from their ${r().inner} bars` : `A bar that reaches both a stop and a target is read from its ${r().inner} bars: none did`}
+          <Show when={r().inner} fallback={props.state.settings.magnify ? tlf('No shorter timeframe to look inside {0} bars: a bar that reached both a stop and a target is taken as stopped', props.timeframe) : tl('A bar that reached both a stop and a target is taken as stopped')}>
+            {r().magnified > 0 || r().ambiguous > 0 ? tlf('{0} bars that reached both a stop and a target read from their {1} bars', r().magnified, r().inner) : tlf('A bar that reaches both a stop and a target is read from its {0} bars: none did', r().inner)}
           </Show>
           <Show when={r().ambiguous > 0}>
             {' '}
-            · <span class="warn">{r().ambiguous} {tl('taken as stopped')}</span>{tl(', the worse of the two')}{r().reading ? ' (reading their lower bars…)' : ''}
+            · <span class="warn">{r().ambiguous} {tl('taken as stopped')}</span>{tl(', the worse of the two')}{r().reading ? tl(' (reading their lower bars…)') : ''}
           </Show>
         </li>
         <li>
           {r().funding === 'paid'
-            ? `Funding paid at ${r().settlements.toLocaleString('en-US')} settlements`
+            ? tlf('Funding paid at {0} settlements', r().settlements.toLocaleString('en-US'))
             : r().funding === 'reading'
-              ? 'Reading the funding history…'
+              ? tl('Reading the funding history…')
               : r().funding === 'none'
-                ? 'Funding not counted: this exchange’s history is not read'
+                ? tl('Funding not counted: this exchange’s history is not read')
                 : r().funding === 'failed'
-                  ? 'Funding not counted: its history could not be read'
+                  ? tl('Funding not counted: its history could not be read')
                   : r().funding === 'spot'
-                    ? 'Spot: no funding'
-                    : 'Funding off'}
-          {r().skipped > 0 ? ` · ${r().skipped} orders not filled (no stop to size by, or no equity left)` : ''}
+                    ? tl('Spot: no funding')
+                    : tl('Funding off')}
+          {r().skipped > 0 ? tlf(' · {0} orders not filled (no stop to size by, or no equity left)', r().skipped) : ''}
         </li>
         <li>{tl('Worked out in this browser from the exchange’s bars. A backtest is the past: costs, fills and the market itself differ live.')}</li>
       </ul>
@@ -385,7 +388,7 @@ function warnings(props: TesterProps & { result: Ok; rows: TradeRow[]; stats: St
   if (open && rows.length === 1 && !guarded) {
     const side = open.long ? 'long' : 'short';
     const exits = st.source === 'rules' ? (open.long ? st.rules.exitLong : st.rules.exitShort).list.length : 1;
-    out.push(`Its one trade, a ${side} since ${when(open.entryTime)}, is still open, so there is no win rate or profit factor yet: ${exits === 0 ? `no rule exits a ${side}, ` : ''}no stop or target is set, and the other side's entry never came to reverse it. Add an exit rule, or a stop or take profit under Account and orders.`);
+    out.push(tlf('Its one trade, a {0} since {1}, is still open, so there is no win rate or profit factor yet: {2}no stop or target is set, and the other side\'s entry never came to reverse it. Add an exit rule, or a stop or take profit under Account and orders.', tl(side), when(open.entryTime), exits === 0 ? tlf('no rule exits a {0}, ', tl(side)) : ''));
   }
   if (st.source === 'rules') {
     const sides: ['long' | 'short', boolean][] = [['long', true], ['short', false]];
@@ -393,7 +396,7 @@ function warnings(props: TesterProps & { result: Ok; rows: TradeRow[]; stats: St
       const set = long ? st.rules.long : st.rules.short;
       const wanted = (long && s.side !== 'short') || (!long && s.side !== 'long');
       if (!wanted || set.list.length === 0 || rows.some((t) => t.long === long)) continue;
-      out.push(`No ${side} was entered: its ${set.list.length > 1 && set.all ? `${set.list.length} conditions were never all true on the same bar` : 'condition never came true'} on these ${props.result.time.length.toLocaleString('en-US')} bars.${set.list.length > 1 && set.all ? ' A cross and a level rarely meet on one bar: try “any of these”, or a level on its own.' : ''}`);
+      out.push(`${tlf('No {0} was entered: {1} on these {2} bars.', tl(side), set.list.length > 1 && set.all ? tlf('its {0} conditions were never all true on the same bar', set.list.length) : tl('its condition never came true'), props.result.time.length.toLocaleString('en-US'))}${set.list.length > 1 && set.all ? ` ${tl('A cross and a level rarely meet on one bar: try “any of these”, or a level on its own.')}` : ''}`);
     }
   }
   return out;
@@ -423,11 +426,11 @@ function Trades(props: { rows: TradeRow[]; result: Ok; precision: number; market
     <div class="bt-trades">
       <div class="bt-bar">
         <span class="dim">
-          {props.rows.length} {tl('trades')}{props.rows.length > MOST_ROWS ? ` · the ${asc() ? 'oldest' : 'newest'} ${MOST_ROWS} shown` : ''} {tl('· click one to see it on the chart')}
+          {props.rows.length} {tl('trades')}{props.rows.length > MOST_ROWS ? tlf(' · the {0} {1} shown', asc() ? tl('oldest') : tl('newest'), MOST_ROWS) : ''} {tl('· click one to see it on the chart')}
         </span>
         <span class="spacer" />
         <button class="dbtn" onClick={() => setAsc((v) => !v)}>
-          {asc() ? 'Oldest first' : 'Newest first'}
+          {asc() ? tl('Oldest first') : tl('Newest first')}
         </button>
         <button class="dbtn" disabled={props.rows.length === 0} onClick={csv}>
           {tl('Download CSV')}
@@ -454,7 +457,7 @@ function Trades(props: { rows: TradeRow[]; result: Ok; precision: number; market
               {(t) => (
                 <tr onClick={() => props.onShow(t.entryTime - 20 * barMs(), (t.open ? Date.now() : t.exitTime) + 20 * barMs())}>
                   <td class="dim">{t.n}</td>
-                  <td class={t.long ? 'bull' : 'bear'}>{t.long ? 'Long' : 'Short'}</td>
+                  <td class={t.long ? 'bull' : 'bear'}>{t.long ? tl('Long') : tl('Short')}</td>
                   <td>
                     <span class="dim">{when(t.entryTime)}</span> {price(t.entryPrice)}
                   </td>

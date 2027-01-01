@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A position's legs as its drawing keeps them: `legs` in its style, each a
  * kind, a price and a percent of the size its entry buys — `t,0.18,50|c,…|a,…`

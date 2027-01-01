@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The US economic calendar as a panel reads it: whether a release came in above
  * or below what was expected, what is next, and the list in the order it is
@@ -30,11 +33,11 @@ export function countdown(ms: number): string {
   return `${d > 0 ? `${d}d ` : ''}${d > 0 || h > 0 ? `${pad(h)}:` : ''}${pad(m)}:${pad(s)}`;
 }
 
-/** How long after its time a release counts as due rather than simply without a figure: Nasdaq's can be half an hour late, or more. */
+/** How long after its time a release counts as due rather than simply without a figure: FRED's can be an hour late, or more. */
 const DUE_MS = 3 * 3_600_000;
 
-/** Its time has come, its figure has not, and there is a figure to come: a speech has none. */
-export const isDue = (e: EconEvent, now: number): boolean => !e.allDay && e.at <= now && now - e.at < DUE_MS && e.actual === null && (e.forecast !== null || e.previous !== null);
+/** Its time has come, its figure has not, and there is one to come: a speech has none. */
+export const isDue = (e: EconEvent, now: number): boolean => !e.allDay && e.at <= now && now - e.at < DUE_MS && e.actual === null && e.awaited;
 
 /** The releases next to come, all at the one time, the ones everyone waits for first. */
 export function nextOf(events: readonly EconEvent[], now: number): EconEvent[] {

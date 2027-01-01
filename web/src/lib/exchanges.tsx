@@ -1,14 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Exchanges and their marks. Those `live` can be charted — they have venues,
  * streams and history loaders.
  * Marks are the official ones, on a black disc, from rsalianto's exchange icons.
  */
-import { Show, type Component, type JSX } from 'solid-js';
+import { createSignal, Show, type Component, type JSX } from 'solid-js';
 import { Dynamic, For } from 'solid-js/web';
-import { MARKS, type ExchangeMark } from './exchange-marks';
+import type { ExchangeMark } from './exchange-marks';
+import { tlf } from './i18n';
 import { parseMarket, ratioLegs, venueLabel, type Venue } from './markets';
 
-export type ExchangeId = 'binance' | 'bybit' | 'okx' | 'bitget' | 'hyperliquid' | 'kraken' | 'lighter' | 'index' | 'gate' | 'htx' | 'bitfinex' | 'aster' | 'deribit' | 'coinbase' | 'bitstamp';
+export type ExchangeId = 'binance' | 'bybit' | 'okx' | 'bitget' | 'hyperliquid' | 'kraken' | 'lighter' | 'index' | 'gate' | 'htx' | 'bitfinex' | 'aster' | 'deribit' | 'coinbase' | 'bitstamp' | 'bingx' | 'blofin' | 'bitunix' | 'upbit' | 'bithumb' | 'kucoin' | 'cryptocom' | 'hashkey' | 'mexc' | 'woofi' | 'nado' | 'poloniex';
 
 interface LogoProps {
   size?: number;
@@ -40,25 +44,50 @@ function Paths(props: LogoProps & { mark: ExchangeMark }) {
   );
 }
 
-/** Every mark is path data the engine draws too — one source of artwork. */
-const logo = (id: ExchangeId): Component<LogoProps> => (p) => <Paths size={p.size} mark={MARKS[id]} />;
+/** The marks' artwork, read just after the page is up rather than with it: a mark keeps its place empty until then. */
+const [marks, setMarks] = createSignal<Record<ExchangeId, ExchangeMark>>();
+export const loadMarks = () =>
+  import('./exchange-marks').then((m) => {
+    setMarks(() => m.MARKS);
+    return m;
+  });
 
+/** Every mark is path data the engine draws too — one source of artwork. */
+const logo = (id: ExchangeId): Component<LogoProps> => (p) => (
+  <Show when={marks()} fallback={<Mark size={p.size} viewBox="0 0 1 1" children={null} />}>
+    {(all) => <Paths size={p.size} mark={all()[id]} />}
+  </Show>
+);
+
+/** In the order the exchange lists show them: Index, tradoor's own, last. */
 export const EXCHANGES: Record<ExchangeId, ExchangeDef> = {
   binance: { id: 'binance', name: 'Binance', live: true, Logo: logo('binance') },
   bybit: { id: 'bybit', name: 'Bybit', live: true, Logo: logo('bybit') },
   okx: { id: 'okx', name: 'OKX', live: true, Logo: logo('okx') },
   bitget: { id: 'bitget', name: 'Bitget', live: true, Logo: logo('bitget') },
   hyperliquid: { id: 'hyperliquid', name: 'Hyperliquid', live: true, Logo: logo('hyperliquid') },
-  kraken: { id: 'kraken', name: 'Kraken', live: true, Logo: logo('kraken') },
-  lighter: { id: 'lighter', name: 'Lighter', live: true, Logo: logo('lighter') },
-  index: { id: 'index', name: 'Index', live: true, Logo: logo('index') },
   gate: { id: 'gate', name: 'Gate', live: true, Logo: logo('gate') },
+  lighter: { id: 'lighter', name: 'Lighter', live: true, Logo: logo('lighter') },
+  bingx: { id: 'bingx', name: 'BingX', live: true, Logo: logo('bingx') },
+  kraken: { id: 'kraken', name: 'Kraken', live: true, Logo: logo('kraken') },
   htx: { id: 'htx', name: 'HTX', live: true, Logo: logo('htx') },
   bitfinex: { id: 'bitfinex', name: 'Bitfinex', live: true, Logo: logo('bitfinex') },
   aster: { id: 'aster', name: 'Aster', live: true, Logo: logo('aster') },
   deribit: { id: 'deribit', name: 'Deribit', live: true, Logo: logo('deribit') },
   coinbase: { id: 'coinbase', name: 'Coinbase', live: true, Logo: logo('coinbase') },
   bitstamp: { id: 'bitstamp', name: 'Bitstamp', live: true, Logo: logo('bitstamp') },
+  blofin: { id: 'blofin', name: 'BloFin', live: true, Logo: logo('blofin') },
+  bitunix: { id: 'bitunix', name: 'Bitunix', live: true, Logo: logo('bitunix') },
+  upbit: { id: 'upbit', name: 'Upbit', live: true, Logo: logo('upbit') },
+  bithumb: { id: 'bithumb', name: 'Bithumb', live: true, Logo: logo('bithumb') },
+  kucoin: { id: 'kucoin', name: 'KuCoin', live: true, Logo: logo('kucoin') },
+  cryptocom: { id: 'cryptocom', name: 'Crypto.com', live: true, Logo: logo('cryptocom') },
+  hashkey: { id: 'hashkey', name: 'HashKey', live: true, Logo: logo('hashkey') },
+  mexc: { id: 'mexc', name: 'MEXC', live: true, Logo: logo('mexc') },
+  woofi: { id: 'woofi', name: 'WOOFi Pro', live: true, Logo: logo('woofi') },
+  nado: { id: 'nado', name: 'Nado', live: true, Logo: logo('nado') },
+  poloniex: { id: 'poloniex', name: 'Poloniex', live: true, Logo: logo('poloniex') },
+  index: { id: 'index', name: 'Index', live: true, Logo: logo('index') },
 };
 
 export const ALL_EXCHANGES: readonly ExchangeDef[] = Object.values(EXCHANGES);
@@ -97,7 +126,7 @@ function OneVenue(props: { market: string; name?: boolean; size?: number }) {
   const ref = () => parseMarket(props.market);
   const exchange = () => exchangeOfVenue(ref()?.venue ?? 'binance');
   return (
-    <span class="venue" data-tip={ref() ? (ref()!.venue === 'index' ? 'Worked out by the tradoor server' : `${exchange().name} ${ref()!.venue.endsWith('perp') ? 'perpetual' : 'spot'}`) : undefined}>
+    <span class="venue" data-tip={ref() ? (ref()!.venue === 'index' ? 'Worked out by the tradoor server' : tlf(ref()!.venue.endsWith('perp') ? '{0} perpetual' : '{0} spot', exchange().name)) : undefined}>
       <ExchangeLogo exchange={exchange()} size={props.size} />
       {props.name ? <span class="venue-name">{exchange().name}</span> : null}
       <span class="kind">{kindLabel(props.market)}</span>

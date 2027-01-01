@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
 import { cents, coinsFor, figures, fits, fullEntry, lossPerCoin, marginFor, parseLegs, runTo, serializeLegs } from './legs.ts';
-import { book, closedPnl, niceTicks, openPnl, pnl, type Trade } from './model.ts';
+import { book, niceTicks, openPnl, pnl, type Fill, type Trade } from './model.ts';
 
 Deno.test('legs read back as they were written, the unreadable dropped', () => {
   const legs = parseLegs('t,110,50|c,95,25|a,97,100|x,1,1|t,112|t,115,0');
@@ -52,6 +55,7 @@ const trade = (over: Partial<Trade>): Trade => ({
   notes: '',
   createdAt: 0,
   updatedAt: 0,
+  tags: [],
   legs: [],
   fills: [],
   ...over,
@@ -63,7 +67,11 @@ Deno.test('a trade with fills is weighed by them, against their average entry', 
     { kind: 'add', price: 96, qty: 1, at: 1 },
     { kind: 'take', price: 110, qty: 1, at: 2, leg: 0 },
   ];
-  assertEquals(book(trade({ fills })), { bought: 2, sold: 1, held: 1, avgEntry: 98, realized: 12 });
+  assertEquals(book(trade({ fills })), { bought: 2, sold: 1, held: 1, avgEntry: 98, at: 98, realized: 12, made: [null, null, 12] });
+  // More put in after some came out: what was made by then stays as it was, and the whole still adds up.
+  const later: Fill[] = [{ kind: 'entry', price: 100, qty: 1, at: 1 }, { kind: 'take', price: 110, qty: 0.5, at: 2 }, { kind: 'add', price: 90, qty: 0.5, at: 3 }];
+  assertEquals(book({ side: 'long', fills: later }), { bought: 1.5, sold: 0.5, held: 1, avgEntry: 145 / 1.5, at: 95, realized: 5, made: [null, 5, null] });
+  assertEquals(book({ side: 'long', fills: [...later, { kind: 'cut', price: 95, qty: 1, at: 4 }] }).realized, 55 + 95 - 145);
   assertEquals(openPnl(trade({ status: 'open', fills }), 100), 14, 'twelve taken, two more on the coin held');
   const closed = trade({ status: 'win', exit: 115, fees: 1, fills: [...fills, { kind: 'target', price: 120, qty: 1, at: 3 }] });
   assertEquals(pnl(closed), 33, '12 + 22, a dollar of fees off');
@@ -88,18 +96,6 @@ Deno.test('with legs drawn the loss is at most what the stop costs with them fil
 
 Deno.test('money in a field keeps its cents, or a few figures below a dollar', () => {
   assertEquals([cents(99.999999), cents(12.345), cents(0.012345)], [100, 12.35, 0.01235]);
-});
-
-Deno.test('a close by hand reads before it is saved', () => {
-  const plain = { side: 'long' as const, entry: 100, qty: 2, fills: [] };
-  assertEquals(closedPnl(plain, { entry: 100, qty: 2, exit: 110, fees: 1 }), 19);
-  assertEquals(closedPnl(plain, { entry: 100, qty: 4, exit: 90, fees: 0 }), -40, 'at the new size');
-  assertEquals(closedPnl(plain, { entry: 100, qty: 2, exit: null, fees: 0 }), 0, 'break-even is out at the entry');
-  assertEquals(closedPnl({ ...plain, side: 'short' }, { entry: 100, qty: 2, exit: 90, fees: 0 }), 20);
-  const taken = { ...plain, fills: [{ kind: 'entry' as const, price: 100, qty: 2, at: 0 }, { kind: 'take' as const, price: 110, qty: 1, at: 1 }, { kind: 'stop' as const, price: 90, qty: 1, at: 2 }] };
-  assertEquals(closedPnl(taken, { entry: 100, qty: 2, exit: 105, fees: 0 }), 15, 'what price took stays, the rest out where the hand says');
-  assertEquals(closedPnl(taken, { entry: 100, qty: 4, exit: 105, fees: 0 }), 30, 'all of it at twice the size');
-  assertEquals(closedPnl(taken, { entry: 98, qty: 2, exit: 105, fees: 0 }), 14, 'the entry moved: in there and out at once');
 });
 
 Deno.test('an axis has round figures that cover its range', () => {

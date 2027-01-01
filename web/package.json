@@ -8,33 +8,163 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "tsc --noEmit",
-    "test": "deno test --quiet",
+    "test": "deno test --conditions=browser --quiet --allow-read=src/wasm,src/styles.css,public/moved.js,../crates/book-wasm/src/view.rs",
     "size": "size-limit"
   },
   "size-limit": [
     {
       "name": "app js",
       "path": ["dist/assets/index-*.js", "dist/assets/solid-*.js", "dist/assets/store-*.js", "dist/assets/api-*.js", "dist/assets/markets-*.js", "dist/assets/prefs-*.js"],
-      "limit": "67 kB"
+      "limit": "80.6 kB"
     },
     {
       "name": "engine worker js",
       "path": "dist/assets/worker-*.js",
-      "limit": "26 kB"
+      "limit": "31.1 kB"
+    },
+    {
+      "name": "history worker js",
+      "path": "dist/assets/fill-worker-*.js",
+      "limit": "9 kB"
+    },
+    {
+      "name": "history from exchanges js",
+      "path": "dist/assets/fill-exchange-*.js",
+      "limit": "9 kB"
+    },
+    {
+      "name": "heatmap worker js",
+      "path": "dist/assets/heat-worker-*.js",
+      "limit": "4.5 kB"
+    },
+    {
+      "name": "heatmap wasm",
+      "path": "dist/assets/heatmap-*.wasm",
+      "limit": "27 kB",
+      "gzip": true
+    },
+    {
+      "name": "spaghetti worker js",
+      "path": "dist/assets/spaghetti-worker-*.js",
+      "limit": "14 kB"
+    },
+    {
+      "name": "spaghetti wasm",
+      "path": "dist/assets/spaghetti-*.wasm",
+      "limit": "20 kB",
+      "gzip": true
+    },
+    {
+      "name": "order book worker js",
+      "path": "dist/assets/book-worker-*.js",
+      "limit": "20 kB"
+    },
+    {
+      "name": "order book wasm",
+      "path": "dist/assets/book-*.wasm",
+      "limit": "39 kB",
+      "gzip": true
     },
     {
       "name": "engine wasm",
       "path": "dist/assets/tradoor_wasm_bg-*.wasm",
-      "limit": "144 kB",
+      "limit": "196 kB",
+      "gzip": true
+    },
+    {
+      "name": "footprint wasm",
+      "path": "dist/assets/footprint-*.wasm",
+      "limit": "13 kB",
+      "gzip": true
+    },
+    {
+      "name": "tape wasm",
+      "path": "dist/assets/tape-*.wasm",
+      "limit": "8.5 kB",
+      "gzip": true
+    },
+    {
+      "name": "rules wasm",
+      "path": "dist/assets/rules-*.wasm",
+      "limit": "54 kB",
       "gzip": true
     },
     {
       "name": "frost script wasm",
       "path": "dist/assets/frost-script-*.wasm",
-      "limit": "90 kB",
+      "limit": "102.1 kB",
+      "gzip": true
+    },
+    {
+      "name": "order signer wasm",
+      "path": "dist/assets/trade-*.wasm",
+      "limit": "33.5 kB",
+      "gzip": true
+    },
+    {
+      "name": "lighter signer wasm",
+      "path": "dist/assets/lighter-*.wasm",
+      "limit": "24 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Binance",
+      "path": "dist/assets/order-binance-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, BingX",
+      "path": "dist/assets/order-bingx-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Bitget",
+      "path": "dist/assets/order-bitget-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Bitunix",
+      "path": "dist/assets/order-bitunix-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Bybit",
+      "path": "dist/assets/order-bybit-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Gate",
+      "path": "dist/assets/order-gate-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Hyperliquid",
+      "path": "dist/assets/order-hyperliquid-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, Lighter",
+      "path": "dist/assets/order-lighter-*.wasm",
+      "limit": "160 kB",
+      "gzip": true
+    },
+    {
+      "name": "order core wasm, OKX",
+      "path": "dist/assets/order-okx-*.wasm",
+      "limit": "160 kB",
       "gzip": true
     }
   ],
+  "overrides": {
+    "parse5": "8.1.1"
+  },
   "dependencies": {
     "solid-js": "1.9.17"
   },
@@ -43,7 +173,7 @@
     "@size-limit/file": "13.1.1",
     "size-limit": "13.1.1",
     "typescript": "7.0.2",
-    "vite": "8.3.4",
-    "vite-plugin-solid": "2.11.14"
+    "vite": "8.3.8",
+    "vite-plugin-solid": "2.11.17"
   }
 }

@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
 /* The Community's showcase: tradoor's dark page, a grid of cards, one script opened over it. */
 :root {
   --bg: #070907;
@@ -38,6 +41,8 @@ svg.ice { display: inline-block; width: 1em; height: 1em; vertical-align: -0.19e
 .bar input { flex: 1 1 280px; min-width: 0; height: 32px; padding: 0 12px; border: 1px solid var(--border); background: var(--surface); }
 .bar input:focus { outline: none; border-color: var(--ice); }
 .bar select { height: 32px; padding: 0 8px; border: 1px solid var(--border); background: var(--surface); }
+/* An iPhone zooms the page into a field with letters under 16px. */
+@media (any-pointer: coarse) { .bar :is(input, select) { height: 38px; font-size: 16px; } }
 .bar .count { color: var(--dim); font-size: .75rem; }
 
 .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 26px 20px; }
@@ -66,7 +71,8 @@ dialog.open-script::backdrop { background: rgb(0 0 0 / 0.7); }
 .open-script h2 { margin: 0; font-size: 1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .open-script .by { color: var(--dim); font-size: .75rem; }
 .open-script .tabs { display: flex; gap: 4px; }
-.open-script .tabs button { padding: 4px 12px; border: 1px solid var(--border); background: none; color: var(--muted); cursor: pointer; }
+.open-script .tabs button { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 12px; border: 1px solid var(--border); background: none; color: var(--muted); cursor: pointer; }
+.open-script .tabs span { text-box: trim-both cap alphabetic; }
 .open-script .tabs button.on { border-color: var(--text); background: var(--text); color: var(--bg); }
 .open-script .x { padding: 2px 6px; border: 0; background: none; color: var(--dim); font-size: .6875rem; cursor: pointer; }
 .open-script .x:hover { color: var(--text); }
@@ -74,8 +80,17 @@ dialog.open-script::backdrop { background: rgb(0 0 0 / 0.7); }
 .chart-pane { position: relative; height: min(62vh, 560px); background: #0f0f0f; }
 .chart-pane[hidden] { display: none; }
 .chart-label { position: absolute; top: 8px; left: 10px; z-index: 1; color: var(--muted); font-size: .71875rem; pointer-events: none; }
-.canvasbox { position: absolute; inset: 0; overflow: hidden; touch-action: none; user-select: none; }
+.canvasbox { position: absolute; inset: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .canvasbox canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+/* The coins a script compares (lines.ts): their scale over the engine's, the figure at the pointer, what they are doing. */
+.canvasbox > canvas.spag-scale { right: auto; pointer-events: none; }
+.canvasbox > canvas.cover { z-index: 2; }
+.spag-tag, .spag-said { position: absolute; z-index: 1; display: flex; align-items: center; justify-content: center; font-size: .6875rem; line-height: 1; pointer-events: none; }
+.spag-tag { height: 18px; transform: translateY(-50%); background: #2a2f2a; color: var(--text); }
+/* On the chart's own ground (lines.ts INK), for the grid not to run through it. */
+.spag-said { left: 6px; height: 14px; padding: 0 4px; background: #0f0f0f; color: var(--muted); }
+.spag-tag[hidden], .spag-said[hidden] { display: none; }
+.spag-tag span, .spag-said span { text-box: trim-both cap alphabetic; }
 .chart-wait { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); pointer-events: none; }
 .chart-wait[hidden] { display: none; }
 .source { height: min(62vh, 560px); overflow: auto; padding: 14px 16px; background: var(--bg); font: .75rem/1.6 var(--font); white-space: pre; }
@@ -96,4 +111,11 @@ dialog.open-script::backdrop { background: rgb(0 0 0 / 0.7); }
   .open-script .head { flex-wrap: wrap; }
   .open-script .foot { flex-direction: column; }
   .chart-pane, .source { height: 52vh; }
+}
+/* A phone: the name in full beside the close, and the two tabs a row of their own under it. */
+@media (max-width: 560px) {
+  .open-script .head { gap: 10px 16px; }
+  .open-script h2 { white-space: normal; overflow-wrap: anywhere; }
+  .open-script .tabs { order: 1; width: 100%; }
+  .open-script .tabs button { flex: 1; }
 }

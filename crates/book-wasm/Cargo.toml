@@ -1,0 +1,13 @@
+[package]
+name = "tradoor-book-wasm"
+description = "The Order Book panel for the browser: books of several exchanges held, merged into rows and laid out as quads for the graphics chip, in the panel's worker: no imports."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tradoor-core.workspace = true

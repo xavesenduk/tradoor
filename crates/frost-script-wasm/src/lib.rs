@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Frost Script in the browser, behind the plainest interface there is: the page
 //! writes bytes and numbers into this module's memory, calls one function, and
 //! reads bytes and numbers back. The module imports nothing — it cannot call
@@ -9,9 +12,11 @@
 //! follow in the values, in the same order:
 //!
 //! ```text
-//! pane    1
+//! pane    1                                       0 over the candles, 1 in a pane of its own, 2 behind the candles
 //! plot    line  4278190335  15  0  0  0  RSI    kind, colour, width in tenths, style, offset, coloured a bar each, title
 //!                                                 + a value a bar, then a colour a bar where it is coloured so
+//! candles 0     1    0  0  Shifted              bars (ohlc), body coloured, wicks, borders, title
+//!                                                 + open, high, low, close a bar each, then a colour a bar for each one given
 //! fill    0     2    4278190335                  upper, lower, colour
 //! mark    0     4278190335   Buy                 above, colour, text      + 1 or 0 a bar
 //! bg                                              a colour a bar
@@ -19,8 +24,18 @@
 //! line    4278190335  10  0  0                   colour, width in tenths, style, extend   + x1 y1 x2 y2
 //! label   4278190335  0  0  1  0  HH␟+2%         colour, text colour, place, size, plain, text  + x y
 //! box     4278190335  4278190335  10             fill, border, width in tenths   + x1 y1 x2 y2
+//! drawing fib  2  4278190335  20  0  Top  levels=…  one of the chart's drawing tools: kind, points, colour,
+//!                                                 width in tenths, style, text, settings   + x y a point
 //! table   0     2                                 down, across
 //! cell    0     1     4278190335  0  Avg rise     column, row, colour, background, text
+//! title   CVD · Spot                              its name in the legend
+//! overlay 30    5                                 in the candle pane along its foot: height and gap above, percent
+//! want    bybit-perp                              another market it read and was not given
+//! read    okx-spot:ETHUSDT                        one it was given and read
+//! alert   3     1     Up at 61,204               an alert(…): its mark (its hits the bars it held on),
+//!                                                 whether it held on the newest bar, its text there
+//! compare top 100  16711680  15  0  10  0          fx_describe alone: coins, colour (red, green, blue), width in
+//!                                                 tenths, counted from, lines named, bold
 //! error   3     12    ema(…) …                    line, column, message
 //! ```
 //!
@@ -34,7 +49,8 @@
 //! `TRADE` a trade (see `trade`), the equity a bar, and the bars decided as stopped.
 use std::cell::RefCell;
 
-use tradoor_frost_script::{backtest, describe, run, Bars, Error, Exit, Funding, Inner, InputKind, Output, PlotKind, PlotStyle, Report, Settings, Size, Trade};
+use tradoor_frost_script::{backtest, describe_with, run_live, Bars, Live, Other, Error, Exit, Funding, Inner, InputKind, Output, PlotKind, PlotStyle, Report, Settings, Size, Trade};
+use tradoor_core::studies::DRAWING_KINDS;
 
 #[derive(Default)]
 struct Out {
@@ -45,6 +61,8 @@ struct Out {
 thread_local! {
     static OUT: RefCell<Out> = RefCell::new(Out::default());
     static REPORT: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// The charts' scripts, each as it stood before the bar still forming.
+    static LIVE: RefCell<Vec<Live>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Numbers a trade is written as.
@@ -53,12 +71,21 @@ pub const TRADE: usize = 17;
 /// A text on one field of a line: no tab, line break or other control character
 /// of a script's can end the field, or the line, or split a list of choices.
 fn clean(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+    tidy(s, ' ')
 }
 
 /// A text that keeps its line breaks, as ␟, and no other control character.
 fn multiline(s: &str) -> String {
-    s.chars().map(|c| if c == '\n' { '\u{1f}' } else if c.is_control() { ' ' } else { c }).collect()
+    tidy(s, '\u{1f}')
+}
+
+fn tidy(s: &str, line_break: char) -> String {
+    s.chars().map(|c| if c == '\n' { line_break } else if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// A colour a bar, among the numbers.
+fn paint(values: &mut Vec<f64>, colours: &[u32]) {
+    values.extend(colours.iter().map(|c| f64::from(*c)));
 }
 
 fn colour(c: Option<u32>) -> String {
@@ -97,8 +124,26 @@ fn kind(k: PlotKind) -> &'static str {
     }
 }
 
+/// A line of tab-split fields: one printer for every line, as one `format!`
+/// a line would write each its own code into the wasm.
+fn row(t: &mut String, head: &str, fields: &[&dyn std::fmt::Display]) {
+    use std::fmt::Write;
+    t.push_str(head);
+    for f in fields {
+        let _ = write!(t, "\t{f}");
+    }
+    t.push('\n');
+}
+
+/// Where it is drawn: 0 over the candles, 1 in a pane of its own, 2 behind the candles.
+fn pane(own: bool, behind: bool) -> u8 {
+    if own { 1 } else { 2 * u8::from(behind) }
+}
+
 fn error(e: &Error) -> String {
-    format!("error\t{}\t{}\t{}\n", e.line, e.col, clean(&e.message))
+    let mut t = String::new();
+    row(&mut t, "error", &[&e.line, &e.col, &clean(&e.message)]);
+    t
 }
 
 /// Space for `len` bytes the page writes into, freed with `fx_free`: on an
@@ -135,65 +180,118 @@ unsafe fn numbers<'a>(ptr: *const f64, len: usize) -> &'a [f64] {
     if ptr.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
 }
 
-/// What a script draws, as the text and numbers the chart engine reads.
-fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
-    let mut t = format!("pane\t{}\n", u8::from(out.own_pane));
+/// What a script draws, as the text and numbers the chart engine reads (the
+/// server's too, for the Community's cards: bins/server showcase).
+pub fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
+    let mut t = String::new();
+    row(&mut t, "pane", &[&pane(out.own_pane, out.behind)]);
     let mut values = Vec::with_capacity((out.plots.len() + out.marks.len()) * n);
     for p in &out.plots {
-        t += &format!("plot\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", kind(p.kind), colour(p.color), tenths(p.width), style(p.style), p.offset, u8::from(p.colors.is_some()), clean(&p.title));
+        row(&mut t, "plot", &[&kind(p.kind), &colour(p.color), &tenths(p.width), &style(p.style), &p.offset, &u8::from(p.colors.is_some()), &clean(&p.title)]);
         values.extend_from_slice(&p.values);
         if let Some(c) = &p.colors {
-            values.extend(c.iter().map(|c| f64::from(*c)));
+            paint(&mut values, c);
+        }
+    }
+    if let Some(k) = &out.candles {
+        let [a, b, c] = k.paint.each_ref().map(|p| u8::from(p.is_some()));
+        row(&mut t, "candles", &[&u8::from(k.ohlc), &a, &b, &c, &clean(&k.title)]);
+        for j in 0..4 {
+            values.extend(k.bars.iter().map(|b| b[j]));
+        }
+        for c in k.paint.iter().flatten() {
+            paint(&mut values, c);
         }
     }
     for f in &out.fills {
-        t += &format!("fill\t{}\t{}\t{}\n", f.upper, f.lower, f.color);
+        row(&mut t, "fill", &[&f.upper, &f.lower, &f.color]);
     }
     for m in &out.marks {
-        t += &format!("mark\t{}\t{}\t{}\n", u8::from(m.above), m.color, clean(&m.text));
+        row(&mut t, "mark", &[&u8::from(m.above), &m.color, &clean(&m.text)]);
         values.extend(m.hits.iter().map(|h| if *h { 1.0 } else { 0.0 }));
     }
     for b in &out.backgrounds {
         t += "bg\n";
-        values.extend(b.iter().map(|c| f64::from(*c)));
+        paint(&mut values, b);
     }
     if let Some(b) = &out.bar_colors {
         t += "bars\n";
-        values.extend(b.iter().map(|c| f64::from(*c)));
+        paint(&mut values, b);
     }
-    for l in &out.lines {
-        t += &format!("line\t{}\t{}\t{}\t{}\n", l.color, tenths(l.width), l.style, l.extend);
-        values.extend([l.x1, l.y1, l.x2, l.y2]);
-    }
-    for l in &out.labels {
-        t += &format!("label\t{}\t{}\t{}\t{}\t{}\t{}\n", l.color, l.text_color, l.place, l.size, u8::from(l.plain), multiline(&l.text));
-        values.extend([l.x, l.y]);
-    }
-    for b in &out.boxes {
-        t += &format!("box\t{}\t{}\t{}\n", b.fill, b.border, tenths(b.width));
-        values.extend([b.x1, b.y1, b.x2, b.y2]);
+    // Those on the other side of the candles than their script come first, a row after them to say so.
+    let under = out.behind && !out.own_pane;
+    for other in [true, false] {
+        let here = |behind: Option<bool>| (behind == Some(!under)) == other;
+        let from = t.len();
+        for l in out.lines.iter().filter(|l| here(l.behind)) {
+            row(&mut t, "line", &[&l.color, &tenths(l.width), &l.style, &l.extend]);
+            values.extend([l.x1, l.y1, l.x2, l.y2]);
+        }
+        for l in out.labels.iter().filter(|l| here(l.behind)) {
+            row(&mut t, "label", &[&l.color, &l.text_color, &l.place, &l.size, &u8::from(l.plain), &multiline(&l.text)]);
+            values.extend([l.x, l.y]);
+        }
+        for b in out.boxes.iter().filter(|b| here(b.behind)) {
+            row(&mut t, "box", &[&b.fill, &b.border, &tenths(b.width)]);
+            values.extend([b.x1, b.y1, b.x2, b.y2]);
+        }
+        for d in out.drawings.iter().filter(|d| here(d.behind)) {
+            row(&mut t, "drawing", &[&DRAWING_KINDS[usize::from(d.kind)].0, &d.points.len(), &d.color, &tenths(d.width), &d.style, &multiline(&d.text), &clean(&d.options)]);
+            values.extend(d.points.iter().flat_map(|(x, y)| [*x, *y]));
+        }
+        if other && t.len() > from {
+            t += "other\n";
+        }
     }
     if let Some(table) = &out.table {
-        t += &format!("table\t{}\t{}\n", table.down, table.across);
+        row(&mut t, "table", &[&table.down, &table.across]);
         for c in &table.cells {
-            t += &format!("cell\t{}\t{}\t{}\t{}\t{}\n", c.col, c.row, c.color, c.background, multiline(&c.text));
+            row(&mut t, "cell", &[&c.col, &c.row, &c.color, &c.background, &multiline(&c.text)]);
         }
+    }
+    if let Some(title) = &out.title {
+        row(&mut t, "title", &[&clean(title)]);
+    }
+    if let Some((height, gap)) = out.overlay {
+        row(&mut t, "overlay", &[&(height.round() as u32), &(gap.round() as u32)]);
+    }
+    for w in &out.wanted {
+        row(&mut t, "want", &[&clean(w)]);
+    }
+    for r in &out.read {
+        row(&mut t, "read", &[&clean(r)]);
+    }
+    for a in &out.alerts {
+        row(&mut t, "alert", &[&a.mark, &u8::from(a.text.is_some()), &clean(a.text.as_deref().unwrap_or(""))]);
     }
     (t, values)
 }
 
-/// Run a script over `n` bars, laid out as six columns one after another:
-/// time, open, high, low, close, volume; `decimals` is how many a price of the
+/// The columns a bar is given in, one after another.
+const COLUMNS: usize = 7;
+
+/// Run a script over `n` bars, laid out as seven columns one after another:
+/// time, open, high, low, close, volume and what market buyers took (below 0
+/// where the exchange does not say); `decimals` is how many a price of the
 /// market is written with. 1 when it ran, 0 when it says why not.
+///
+/// `names` are the other markets the script reads, a line each, as it names
+/// them; `others` their bars at the chart's times, six columns a market (open,
+/// high, low, close, volume, buyers), one market after another in that order.
 ///
 /// # Safety
 /// The pointers are the page's allocations, of the lengths given.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fx_run(src: *const u8, src_len: usize, inputs: *const f64, inputs_len: usize, bars: *const f64, n: usize, decimals: u32) -> u32 {
-    let (src, inputs, all) = unsafe { (text(src, src_len), numbers(inputs, inputs_len), numbers(bars, n.saturating_mul(6))) };
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fx_run(src: *const u8, src_len: usize, inputs: *const f64, inputs_len: usize, bars: *const f64, n: usize, decimals: u32, names: *const u8, names_len: usize, others: *const f64) -> u32 {
+    let (src, inputs, all, names) = unsafe { (text(src, src_len), numbers(inputs, inputs_len), numbers(bars, n.saturating_mul(COLUMNS)), text(names, names_len)) };
+    let names: Vec<&str> = names.split('\n').filter(|m| !m.is_empty()).collect();
+    let theirs = unsafe { numbers(others, n.saturating_mul(6).saturating_mul(names.len())) };
     let column = |k: usize| all.get(k * n..(k + 1) * n).unwrap_or(&[]);
-    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5) };
-    let (text, values, ok) = match run(src, inputs, &bars, decimals.min(12) as u8) {
+    let their = |m: usize, k: usize| theirs.get((m * 6 + k) * n..(m * 6 + k + 1) * n).unwrap_or(&[]);
+    let others: Vec<Other> = names.iter().enumerate().map(|(m, market)| Other { market, open: their(m, 0), high: their(m, 1), low: their(m, 2), close: their(m, 3), volume: their(m, 4), buy: their(m, 5) }).collect();
+    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), others: &others };
+    let (text, values, ok) = match LIVE.with(|l| run_live(&mut l.borrow_mut(), src, inputs, &bars, decimals.min(12) as u8)) {
         Ok(out) => {
             let (t, values) = drawing(&out, n);
             (t, values, 1)
@@ -289,10 +387,10 @@ fn report(r: &Report) -> Vec<f64> {
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn fx_backtest(src: *const u8, src_len: usize, inputs: *const f64, inputs_len: usize, bars: *const f64, n: usize, decimals: u32, set: *const f64, set_len: usize, inner: *const f64, inner_n: usize, funding: *const f64, funding_n: usize) -> u32 {
-    let (src, inputs, all, set) = unsafe { (text(src, src_len), numbers(inputs, inputs_len), numbers(bars, n.saturating_mul(6)), numbers(set, set_len)) };
+    let (src, inputs, all, set) = unsafe { (text(src, src_len), numbers(inputs, inputs_len), numbers(bars, n.saturating_mul(COLUMNS)), numbers(set, set_len)) };
     let (low, rates) = unsafe { (numbers(inner, inner_n.saturating_mul(5)), numbers(funding, funding_n.saturating_mul(2))) };
     let column = |k: usize| all.get(k * n..(k + 1) * n).unwrap_or(&[]);
-    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5) };
+    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), others: &[] };
     let lower = |k: usize| low.get(k * inner_n..(k + 1) * inner_n).unwrap_or(&[]);
     let inner = Inner { time: lower(0), open: lower(1), high: lower(2), low: lower(3), close: lower(4) };
     let paid = |k: usize| rates.get(k * funding_n..(k + 1) * funding_n).unwrap_or(&[]);
@@ -324,29 +422,37 @@ pub extern "C" fn fx_report_len() -> usize {
 /// # Safety
 /// As `fx_run`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fx_describe(src: *const u8, src_len: usize) -> u32 {
-    let src = unsafe { text(src, src_len) };
-    let (text, ok) = match describe(src) {
+pub unsafe extern "C" fn fx_describe(src: *const u8, src_len: usize, inputs: *const f64, inputs_len: usize) -> u32 {
+    let (src, inputs) = unsafe { (text(src, src_len), numbers(inputs, inputs_len)) };
+    let (text, ok) = match describe_with(src, inputs) {
         Ok(d) => {
-            let mut t = format!("pane\t{}\n", u8::from(d.own_pane));
+            let mut t = String::new();
+            row(&mut t, "pane", &[&pane(d.own_pane, d.behind)]);
             // Written by tradoor's own printer: the standard one weighs some 20 kB of wasm.
             let num = tradoor_core::format::plain;
             let opt = |v: Option<f64>| v.map_or(String::new(), num);
             for i in &d.inputs {
                 let options: Vec<String> = i.options.iter().map(|o| clean(o)).collect();
-                t += &format!("input\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i.name, num(i.default), opt(i.min), opt(i.max), num(i.step), clean(&i.label), input_kind(i.kind), options.join("\u{1f}"));
+                row(&mut t, "input", &[&i.name, &num(i.default), &opt(i.min), &opt(i.max), &num(i.step), &clean(&i.label), &input_kind(i.kind), &options.join("\u{1f}")]);
             }
             for (title, k, color) in &d.plots {
-                t += &format!("plot\t{}\t{}\t{}\n", kind(*k), colour(*color), clean(title));
+                row(&mut t, "plot", &[&kind(*k), &colour(*color), &clean(title)]);
             }
             for m in &d.marks {
-                t += &format!("mark\t{}\n", clean(m));
+                row(&mut t, "mark", &[&clean(m)]);
             }
             if d.draws {
                 t += "draws\t1\n";
             }
             if d.strategy {
                 t += "strategy\t1\n";
+            }
+            if d.alerts > 0 {
+                row(&mut t, "alerts", &[&d.alerts]);
+            }
+            for c in &d.compares {
+                let [color, width, since, names, bold] = c.look;
+                row(&mut t, "compare", &[&clean(&c.coins), &colour((!color.is_nan()).then_some(color as u32 >> 8)), &tenths(width as f32), &(since as u32), &(names as u32), &(bold as u32)]);
             }
             (t, 1)
         }

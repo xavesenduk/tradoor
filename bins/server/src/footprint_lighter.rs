@@ -1,12 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Lighter's trades, for its footprint. Its stream gives each trade on a
 //! `trade/{market}` channel (the server's other Lighter feed carries only the
 //! last price), and its REST pages back through them a hundred at a time from
-//! the newest — some ten seconds of BTC a page, with no way to start at a time.
+//! the newest — some ten seconds of BTC a page, with no way to start at a time,
+//! and since late 2026 no further than the last half hour or so.
 //!
-//! So the day before the stream began is read back once, in the background, a
+//! So what came before the stream began is read back once, in the background, a
 //! page a second: only the trades older than the first one the stream gave, so
 //! none is counted twice or missed, and only back to the newest minute already
-//! kept, so a restart reads its own gap and not the day again.
+//! kept, so a restart reads its own gap and not the rest again. Whole days come
+//! from the files Lighter publishes (footprint_lighter_files.rs).
+use tradoor_limits::Limited;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +21,7 @@ use serde_json::Value;
 use tokio::time::sleep;
 use tradoor_store::now_ms;
 
-use crate::footprint::{tick_of, unpack, Bar, Footprint};
+use crate::footprint::{join, tick_of, Bar, Footprint};
 
 const REST: &str = "https://mainnet.zklighter.elliot.ai/api/v1/trades";
 /// How far back the first fill reads.
@@ -105,7 +111,7 @@ pub async fn fill(it: Arc<Footprint>, market: String, market_id: String, first: 
             url += "&cursor=";
             url += c;
         }
-        let page: anyhow::Result<Value> = async { Ok(serde_json::from_slice(&http.get(&url).send().await?.error_for_status()?.bytes().await?)?) }.await;
+        let page: anyhow::Result<Value> = async { Ok(serde_json::from_slice(&http.get(&url).send_limited().await?.error_for_status()?.bytes().await?)?) }.await;
         let page = match page {
             Ok(p) => {
                 failed = 0;
@@ -153,7 +159,8 @@ pub async fn fill(it: Arc<Footprint>, market: String, market_id: String, first: 
         while now_ms() < start + 60_000 + 30_000 {
             sleep(Duration::from_secs(5)).await;
         }
-        if let Err(e) = join(&it, &market, tick, start, begun).await {
+        let joined = async { join(&*it.pool().get().await?, &market, tick, start, begun).await }.await;
+        if let Err(e) = joined {
             tracing::warn!(error = %e, "lighter footprint fill: the first minute");
         }
     }
@@ -175,27 +182,6 @@ async fn write(it: &Footprint, market: &str, tick: f64, bars: &[(i64, Bar)]) -> 
             )
             .await?;
     }
-    Ok(())
-}
-
-/// The fill's part of a minute added to what the stream wrote of it.
-async fn join(it: &Footprint, market: &str, tick: f64, minute: i64, mut bar: Bar) -> anyhow::Result<()> {
-    let client = it.pool().get().await?;
-    if let Some(row) = client.query_opt("SELECT base, levels, trades FROM footprint_minute WHERE market = $1 AND minute = $2", &[&market, &minute]).await? {
-        for (level, buy, sell) in unpack(row.get(0), row.get(1)) {
-            let at = bar.levels.entry(level).or_insert((0.0, 0.0));
-            (at.0, at.1) = (at.0 + buy, at.1 + sell);
-        }
-        bar.trades += row.get::<_, i64>(2);
-    }
-    let (base, bytes) = bar.pack();
-    client
-        .execute(
-            "INSERT INTO footprint_minute (market, minute, tick, base, levels, trades) VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (market, minute) DO UPDATE SET tick = EXCLUDED.tick, base = EXCLUDED.base, levels = EXCLUDED.levels, trades = EXCLUDED.trades",
-            &[&market, &minute, &tick, &base, &bytes, &bar.trades],
-        )
-        .await?;
     Ok(())
 }
 

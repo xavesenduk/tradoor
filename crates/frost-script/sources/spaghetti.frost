@@ -1,0 +1,22 @@
+// Spaghetti Chart
+// Up to 150 coins at once, a line each, all on one scale of per cent: who leads,
+// who lags, and who has just left the pack. BTC, which the others are read
+// against, is always one of them. The busiest perpetuals, your
+// watchlist, or coins you pick; the button at the pane's top adds a coin, takes
+// one off, or gives it a colour of its own. Point at a line to pick it out.
+// The lines come from compare(…), which any script can use: copy this one and
+// write your own coins in it, as compare("SOL, AVAX, SUI", aqua).
+pane own
+input coins = "Top 100" from "Top 50", "Top 100", "Top 150", "Watchlist", "My list" "Coins"
+input since = "Screen" from "Screen", "Day", "Week", "Month" "Count from"
+input mine = true "This chart's coin in bold"
+input width = 1 min 0.5 max 4 step 0.5 "Line width"
+input names = 14 min 0 max 40 "Coins named"
+
+title("Spaghetti Chart · " + coins)
+compare(coins, width = width, since = since, names = names)
+// The coins added at the pane's top, whichever set is shown.
+compare("my list", width = width, since = since, names = names)
+// Later ones go over earlier: these two stand out. A coin named here in bold stays, whatever is taken off.
+compare(mine ? "chart" : "", width = width + 1, since = since, names = names, bold = true)
+compare("BTC", orange, width + 1, since, names, true)

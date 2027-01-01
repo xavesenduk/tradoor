@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * One market priced in another — XPL on Bybit in BTC on Binance — as candles.
  *
  * Each side is its own market's series, loaded, archived and refreshed as any
  * chart's would be; the ratio is those two folded to the chart's bars and
- * divided bar by bar, as TradingView draws `A/B`: open over open, close over
+ * divided bar by bar: open over open, close over
  * close, high over high and low over low, the extremes then widened to take in
  * the open and the close. Bars only one side has are left out, and there is no
  * volume: a ratio is not traded.
@@ -13,11 +16,7 @@
  */
 import type { CandleSeries, Cols, Series } from './history';
 import type { SocketState } from './streams';
-
-const empty = (): Cols => {
-  const e = () => new Float64Array(0);
-  return { time: e(), open: e(), high: e(), low: e(), close: e(), volume: e(), buy: e() };
-};
+import { emptyCols } from './cols';
 
 export interface Ohlc {
   open: number;
@@ -95,7 +94,7 @@ export function ratioDecimals(c: Cols): number {
  * chart's own timeframe; each side is asked for what that is in its own bars.
  */
 export class RatioSeries implements CandleSeries {
-  cols: Cols = empty();
+  cols: Cols = emptyCols();
   readonly source = 'ratio' as const;
   /** Each side's latest forming bar, waiting on the other's. */
   private readonly forming: (LiveKline | null)[] = [null, null];
@@ -116,6 +115,21 @@ export class RatioSeries implements CandleSeries {
     /** How many of a side's own bars cover so many of the chart's. */
     private readonly legBars: (leg: Series, bars: number) => number,
   ) {}
+
+  /** Far back (mini.ts), each side's bars there, divided the same way. */
+  async between(from: number, to: number): Promise<Cols> {
+    const [a, b] = await Promise.all(this.legs.map((leg) => leg.between(from, to)));
+    return divide(this.fold(a!), this.fold(b!));
+  }
+
+  get first(): number {
+    return Math.max(...this.legs.map((leg) => leg.first));
+  }
+
+  /** In the chart's bars, as all it holds. */
+  get most(): number {
+    return Math.min(...this.legs.map((leg) => leg.most / this.legBars(leg, 1)));
+  }
 
   /** Older history ends where either side's does. */
   get exhausted(): boolean {
@@ -179,3 +193,6 @@ export class RatioSeries implements CandleSeries {
     for (const listener of [...this.listeners]) listener();
   }
 }
+
+// Bundled as a file of its own (worker.ts), which keeps no exports: the engine finds it here.
+(self as unknown as { tradoorRatio: typeof RatioSeries }).tradoorRatio = RatioSeries;

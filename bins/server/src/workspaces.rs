@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! The terminal layout, stored whole, one set per browser (the owner the
 //! request names). Writes carry the version they were based on, so two tabs
 //! editing one workspace get a 409 instead of silently overwriting each other.
@@ -5,7 +8,9 @@
 //! `default` is the one the app opens and saves as it goes. Any other id is a
 //! layout a signed-in reader saved by name, to open again later.
 
-use axum::extract::{Path, State};
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::Json;
@@ -24,7 +29,8 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+/// `?have=N`: the version the page holds; when it is still the server's, only the version comes back.
+pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
     let owner = owner(&headers)?;
     if !valid_id(&id) {
         return Err(ApiError::bad_request("workspace ids are lowercase letters, digits and dashes"));
@@ -32,7 +38,11 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Pa
     let client = state.pool.get().await?;
     let row = client.query_opt("SELECT name, doc, version FROM workspace WHERE owner = $1 AND id = $2", &[&owner, &id]).await?;
     let row = row.ok_or_else(|| ApiError::not_found(format!("workspace '{id}' not found")))?;
-    Ok(Json(json!({ "id": id, "name": row.get::<_, String>(0), "doc": row.get::<_, Value>(1), "version": row.get::<_, i32>(2) })))
+    let version = row.get::<_, i32>(2);
+    if q.get("have").and_then(|h| h.parse::<i32>().ok()) == Some(version) {
+        return Ok(Json(json!({ "id": id, "version": version })));
+    }
+    Ok(Json(json!({ "id": id, "name": row.get::<_, String>(0), "doc": row.get::<_, Value>(1), "version": version })))
 }
 
 #[derive(Deserialize)]

@@ -1,12 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * Layouts to start from, in the Layouts menu: Classic, the first visit's;
- * Multi-timeframe, one ticker at four timeframes; Order flow, the footprint
- * and its profile with the flow and liquidations under them; and DOM & Tape,
- * a one-minute chart beside the order book and every trade. Picking one lays
- * out the panels; the workspace keeps its theme, favourite timeframes and
- * watchlists.
+ * Layouts to start from, in the Layouts menu: Trading & Order Book, what a
+ * first visit opens on, and Classic, its second desktop; Multi-timeframe, one
+ * ticker at four timeframes; Order flow, the footprint and its profile with
+ * the flow and liquidations under them; DOM & Tape, a one-minute chart beside
+ * the order book and every trade; Trading, a chart over its positions beside
+ * the order ticket; and Trading advanced, with a footprint beside the chart
+ * and the DOM. Picking one lays out the panels; the workspace keeps its theme,
+ * favourite timeframes and watchlists.
  */
 import { DEFAULT_MARKET } from '../lib/markets';
+import { tradingBook } from './first';
 import { bareChart, defaultWorkspace, LINK_COLORS, newPanel, tabsFor, uid, type ChartPanelState, type LayoutNode, type LinkColor, type LinkState, type Panel, type WatchlistPanelState, type WorkspaceDoc } from './model';
 
 export interface LayoutPreset {
@@ -21,7 +27,34 @@ const split = (dir: 'row' | 'column', sizes: number[], children: LayoutNode[]): 
 const links = (green: LinkState): Record<LinkColor, LinkState> => Object.fromEntries(LINK_COLORS.map((c) => [c, c === 'green' ? green : { market: DEFAULT_MARKET, timeframe: '1h' }])) as Record<LinkColor, LinkState>;
 const byId = (...panels: Panel[]): Record<string, Panel> => Object.fromEntries(panels.map((p) => [p.id, p]));
 
+/**
+ * Trading advanced's panels: a five-minute chart beside a fifteen-minute
+ * footprint over the positions, the DOM, the order ticket over the tape. All
+ * but the footprint on the green link, which it follows by ticker (symbols in
+ * step) at its own timeframe.
+ */
+function tradingAdvanced(): Pick<WorkspaceDoc, 'root' | 'panels'> {
+  const at = { link: 'green' as const, market: DEFAULT_MARKET, timeframe: '5m' };
+  const chart: ChartPanelState = { ...bareChart(at), hidden: 'ribbon,ema200', legendShut: false };
+  const footprint: ChartPanelState = { ...bareChart({ link: null, market: DEFAULT_MARKET, timeframe: '15m' }), footprint: true };
+  const [positions, alerts, dom, trade, tape, watchlist, liquidations] = (['positions', 'alerts', 'dom', 'trade', 'tape', 'watchlist', 'liquidations'] as const).map((type) => newPanel(type, at));
+  return {
+    root: split('row', [0.57, 0.19, 0.24], [
+      split('column', [0.7, 0.3], [split('row', [0.5, 0.5], [tabsFor(chart), tabsFor(footprint)]), tabsFor(positions!, alerts!)]),
+      tabsFor(dom!),
+      split('column', [0.58, 0.42], [tabsFor(trade!), tabsFor(tape!, watchlist!, liquidations!)]),
+    ]),
+    panels: Object.fromEntries([chart, footprint, positions!, alerts!, dom!, trade!, tape!, watchlist!, liquidations!].map((p) => [p.id, p])),
+  };
+}
+
 export const LAYOUTS: readonly LayoutPreset[] = [
+  {
+    id: 'trading-book',
+    name: 'Trading & Order Book',
+    note: 'An hourly chart beside the books of several exchanges added together, over your positions; the order ticket over the watchlist',
+    build: () => ({ ...tradingBook(), links: links({ market: DEFAULT_MARKET, timeframe: '1h' }), sync: { symbol: true, interval: false, crosshair: false, time: false, zoom: false } }),
+  },
   {
     id: 'classic',
     name: 'Classic',
@@ -53,7 +86,7 @@ export const LAYOUTS: readonly LayoutPreset[] = [
         ]),
         panels: byId(...charts, watchlist, flow, signals, alerts, liquidations),
         links: links(green),
-        sync: { symbol: true, interval: false, crosshair: true, time: false },
+        sync: { symbol: true, interval: false, crosshair: true, time: false, zoom: false },
       };
     },
   },
@@ -79,7 +112,7 @@ export const LAYOUTS: readonly LayoutPreset[] = [
         ]),
         panels: byId(footprint, tpo, flow, liquidations, watchlist, values, signals, alerts),
         links: links(green),
-        sync: { symbol: true, interval: false, crosshair: true, time: true },
+        sync: { symbol: true, interval: false, crosshair: true, time: true, zoom: false },
       };
     },
   },
@@ -108,9 +141,41 @@ export const LAYOUTS: readonly LayoutPreset[] = [
         ]),
         panels: byId(chart, dom, tape, liquidations, flow, watchlist, values, signals, alerts),
         links: links(green),
-        sync: { symbol: true, interval: false, crosshair: false, time: false },
+        sync: { symbol: true, interval: false, crosshair: false, time: false, zoom: false },
       };
     },
+  },
+  {
+    id: 'trading',
+    name: 'Trading',
+    note: 'A five-minute chart over your positions, the order ticket beside it, with the watchlist, tape and liquidations under the ticket',
+    build: () => {
+      // All on the green link: a ticker picked anywhere is the one charted and traded.
+      const green = { market: DEFAULT_MARKET, timeframe: '5m' };
+      const at = { link: 'green' as const, ...green };
+      const chart: ChartPanelState = { ...bareChart(at), hidden: 'ribbon,ema200', legendShut: false };
+      const positions = newPanel('positions', at);
+      const alerts = newPanel('alerts', at);
+      const trade = newPanel('trade', at);
+      const watchlist = newPanel('watchlist', at);
+      const tape = newPanel('tape', at);
+      const liquidations = newPanel('liquidations', at);
+      return {
+        root: split('row', [0.7, 0.3], [
+          split('column', [0.7, 0.3], [tabsFor(chart), tabsFor(positions, alerts)]),
+          split('column', [0.69, 0.31], [tabsFor(trade), tabsFor(watchlist, tape, liquidations)]),
+        ]),
+        panels: byId(chart, positions, alerts, trade, watchlist, tape, liquidations),
+        links: links(green),
+        sync: { symbol: true, interval: false, crosshair: false, time: false, zoom: false },
+      };
+    },
+  },
+  {
+    id: 'trading-advanced',
+    name: 'Trading advanced',
+    note: 'A five-minute chart beside a fifteen-minute footprint, over your positions; the DOM to click orders on, and the order ticket over the tape',
+    build: () => ({ ...tradingAdvanced(), links: links({ market: DEFAULT_MARKET, timeframe: '5m' }), sync: { symbol: true, interval: false, crosshair: false, time: false, zoom: false } }),
   },
 ];
 
@@ -121,7 +186,7 @@ export function applyLayout(doc: WorkspaceDoc, preset: LayoutPreset): void {
   keepWatchlists(doc, lists);
 }
 
-type List = Pick<WatchlistPanelState, 'markets' | 'collapsed' | 'flags'>;
+type List = Pick<WatchlistPanelState, 'markets' | 'collapsed' | 'flags' | 'cols'>;
 
 /** The watchlist panels, in the order the layout shows them. */
 function placedWatchlists(doc: WorkspaceDoc): WatchlistPanelState[] {
@@ -132,8 +197,8 @@ function placedWatchlists(doc: WorkspaceDoc): WatchlistPanelState[] {
   });
 }
 
-/** The watchlists' markets, sections, folds and flags, copied. */
-export const watchlists = (doc: WorkspaceDoc): List[] => placedWatchlists(doc).map((p) => ({ markets: [...p.markets], collapsed: [...p.collapsed], flags: { ...p.flags } }));
+/** The watchlists' markets, sections, folds, flags and columns, copied. */
+export const watchlists = (doc: WorkspaceDoc): List[] => placedWatchlists(doc).map((p) => ({ markets: [...p.markets], collapsed: [...p.collapsed], flags: { ...p.flags }, cols: p.cols && [...p.cols] }));
 
 /**
  * A reader's lists are theirs, not the layout's: whatever layout comes in —
@@ -143,6 +208,6 @@ export const watchlists = (doc: WorkspaceDoc): List[] => placedWatchlists(doc).m
 export function keepWatchlists(doc: WorkspaceDoc, lists: readonly List[]): void {
   placedWatchlists(doc).forEach((p, i) => {
     const list = lists[i];
-    if (list) Object.assign(p, { markets: [...list.markets], collapsed: [...list.collapsed], flags: { ...list.flags } });
+    if (list) Object.assign(p, { markets: [...list.markets], collapsed: [...list.collapsed], flags: { ...list.flags }, cols: list.cols && [...list.cols] });
   });
 }

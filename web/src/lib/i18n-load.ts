@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A language's words, fetched when it is picked: one catalog a language
  * (src/i18n/<code>.json, English strings to that language's), each its own

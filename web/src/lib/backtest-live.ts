@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * A chart's strategy, backtested as the chart's closed bars change — so a bar
  * closing live tests it forward. The chart's worker hands the bars over
@@ -14,9 +17,12 @@ import { resultOf } from '../engine/backtest-report';
 import type { PoolData, PoolIn, PoolOut } from '../engine/backtest-worker';
 import { call, send } from '../engine/client';
 import type { InnerBars } from '../engine/formula';
-import { TRADE_SIZE, type BacktestResult, type ChartBars, type StrategyDrawing, type StrategyRun } from '../engine/protocol';
+import { TRADE_SIZE, type BacktestResult, type ChartBars, type ChartParts, type StrategyDrawing, type StrategyRun } from '../engine/protocol';
 import { fundingKnown, fundingRates, type FundingRates } from './funding';
 import { parseMarket } from './markets';
+import { orderNotice as notice } from './backtest';
+import { tradeNotes } from './trade-notes';
+import { readJson } from './prefs';
 
 const LOWER: [string, number][] = [
   ['1m', 60_000],
@@ -44,8 +50,6 @@ export const MOST_BARS = 100_000;
 
 const GREEN = 0x26a69aff;
 const RED = 0xff4d5fff;
-const BLUE = 0x2962ffff;
-const ORANGE = 0xff9800ff;
 const GREY = 0x787b86ff;
 
 // ---------------------------------------------------------------- the worker, shared by every chart's tester
@@ -220,8 +224,8 @@ export class LiveBacktest {
       result.reading = this.reading;
       result.funding = run.funding ? this.fundingState : 'off';
       result.settlements = funding?.time.length ?? 0;
-      const own: StrategyDrawing = { label: `Strategy · ${run.name}`, meta: out.meta, values: out.values };
-      const drawn = run.draw && trades.length > 0 ? { label: 'Trades', ...tradesDrawn(trades, bars.time.length) } : null;
+      const own: StrategyDrawing = { label: `Strategy · ${run.name}`, meta: run.parts.plots ? out.meta : 'pane\t0\n', values: out.values };
+      const drawn = run.draw && trades.length > 0 ? { label: 'Trades', ...tradesDrawn(trades, bars, run.parts) } : null;
       send({ t: 'strategyDrawing', id: this.sid, own, trades: drawn });
       this.show(result);
     });
@@ -291,30 +295,43 @@ export class LiveBacktest {
 }
 
 /**
- * The trades as the chart draws them, on the price: an arrow where each was
- * entered and closed, as marks, and a dashed line from its entry to its exit
- * in the colour of how it went.
+ * The trades as the chart draws them, on the price: an arrow on each bar traded
+ * on, as live fills have (under the bar for a buy, over it for a sell), its
+ * note beyond it (lib/trade-notes), and a dashed line from each entry to its
+ * exit in the colour of how it went.
  */
-function tradesDrawn(trades: Float64Array, n: number): { meta: string; values: Float64Array } {
-  const count = trades.length / TRADE_SIZE;
-  const from = Math.max(0, count - DRAWN);
-  const marks = [new Float64Array(n), new Float64Array(n), new Float64Array(n), new Float64Array(n)];
-  const lines: number[] = [];
+function tradesDrawn(trades: Float64Array, bars: ChartBars, parts: ChartParts): { meta: string; values: Float64Array } {
+  const n = bars.time.length;
+  const drawn = trades.subarray(Math.max(0, trades.length - DRAWN * TRADE_SIZE));
+  const marks = new Float64Array(2 * n);
+  const points: number[] = [];
   let rows = '';
-  for (let k = from; k < count; k++) {
-    const t = trades.subarray(k * TRADE_SIZE, (k + 1) * TRADE_SIZE);
-    const long = t[0] === 1;
-    const entryBar = t[1]!;
-    const exitBar = t[4]!;
-    const open = t[13] === 0;
-    if (entryBar >= 0 && entryBar < n) marks[long ? 0 : 1]![entryBar] = 1;
-    if (!open && exitBar >= 0 && exitBar < n) marks[long ? 2 : 3]![exitBar] = 1;
-    rows += `line\t${open ? GREY : t[9]! > 0 ? GREEN : RED}\t12\t1\t0\n`;
-    lines.push(entryBar, t[3]!, exitBar, t[6]!);
+  for (let k = 0; parts.lines && k < drawn.length; k += TRADE_SIZE) {
+    const t = drawn.subarray(k, k + TRADE_SIZE);
+    rows += `line\t${t[13] === 0 ? GREY : t[9]! > 0 ? GREEN : RED}\t12\t1\t0\n`;
+    points.push(t[1]!, t[3]!, t[4]!, t[6]!);
   }
-  const meta = `pane\t0\nmark\t0\t${BLUE}\tLong\nmark\t1\t${ORANGE}\tShort\nmark\t1\t${GREY}\tClose\nmark\t0\t${GREY}\tClose\n${rows}`;
-  const all = new Float64Array(4 * n + lines.length);
-  marks.forEach((m, i) => all.set(m, i * n));
-  all.set(lines, 4 * n);
-  return { meta, values: all };
+  for (const note of tradeNotes(drawn, n, bars.decimals, parts)) {
+    // Past 1 a mark is an arrow, not a dot.
+    if (parts.arrows) marks[(note.buy ? 0 : n) + note.bar] = 2;
+    if (note.lines.length === 0) continue;
+    rows += `label\t${note.pnl > 0 ? GREEN : RED}\t${note.buy ? GREEN : RED}\t${note.buy ? 1 : 0}\t${2 + 4 * Math.min(63, note.room)}\t${parts.back ? 1 : 0}\t${note.lines.join('\x1f')}\n`;
+    points.push(note.bar, (note.buy ? bars.low : bars.high)[note.bar]!);
+  }
+  const values = new Float64Array(2 * n + points.length);
+  values.set(marks);
+  values.set(points, 2 * n);
+  return { meta: `pane\t0\nmark\t0\t${GREEN}\t\nmark\t1\t${RED}\t\n${rows}`, values };
+}
+
+/**
+ * As the kit's `orderNotice` (lib/backtest), and a bar that closed with an
+ * order is also sent to an account where this market and timeframe's strategy
+ * is traded live (trade/strategy-live). Here, not there: lib/backtest is
+ * unit-tested away from a browser, and the order system is all browser.
+ */
+export function orderNotice(v: BacktestResult, seen: string): ReturnType<typeof notice> {
+  const n = notice(v, seen);
+  if (n.what && v.ok && (readJson(`strategyLive:${v.market}|${v.timeframe}`) as { on?: boolean } | null)?.on) void import('../trade/strategy-live').then((x) => x.act(v));
+  return n;
 }

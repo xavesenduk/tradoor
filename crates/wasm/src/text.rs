@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! The text layer: a 2D canvas over the GPU one.
 
-use tradoor_render::{Align, Baseline, Frame};
+use tradoor_render::{Align, Baseline, Color, Frame, Rect};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{OffscreenCanvas, OffscreenCanvasRenderingContext2d as Ctx, Path2d};
 
@@ -20,6 +23,9 @@ struct Mark {
     size: f64,
 }
 
+/// Words of the chart's own as few as this are written on the layer over it.
+const FEW_WORDS: usize = 64;
+
 pub struct TextLayer {
     canvas: OffscreenCanvas,
     ctx: Ctx,
@@ -27,6 +33,11 @@ pub struct TextLayer {
     marks: Vec<Mark>,
     /// Every text in bold, as the theme asks.
     pub bold: bool,
+    /// How far under a font's own middle a digit's is, for each pixel of its size: text set by its middle
+    /// stands in the middle of its box, whatever the font. 0 until `centre`d.
+    pub middle: f32,
+    /// Nothing is on it: most charts have no words of their own, and it is then not wiped with every price.
+    blank: bool,
 }
 
 fn font(size: f32, bold: bool) -> String {
@@ -36,7 +47,7 @@ fn font(size: f32, bold: bool) -> String {
 impl TextLayer {
     pub fn new(canvas: OffscreenCanvas) -> Result<Self, JsValue> {
         let ctx: Ctx = canvas.get_context("2d")?.ok_or("2D canvas is not available")?.dyn_into()?;
-        Ok(Self { canvas, ctx, marks: Vec::new(), bold: false })
+        Ok(Self { canvas, ctx, marks: Vec::new(), bold: false, middle: 0.0, blank: false })
     }
 
     /// Exchange `index`'s mark, one path a line as `tx|ty|scale|fill|d`. An
@@ -95,20 +106,73 @@ impl TextLayer {
         self.ctx.measure_text("0").map_or(size * 0.6, |m| m.width() as f32)
     }
 
-    pub fn draw(&mut self, frame: &Frame) {
-        self.begin(frame, true);
-        self.texts(frame);
+    pub fn centre(&mut self) {
+        self.ctx.set_font(&font(100.0, self.bold));
+        // The digit's top over the font's middle, and over the line it stands on: its own middle is half that down.
+        let top = |from: &str| {
+            self.ctx.set_text_baseline(from);
+            self.ctx.measure_text("0").map_or(0.0, |m| m.actual_bounding_box_ascent()) as f32
+        };
+        let off = (top("middle") - top("alphabetic") / 2.0) / 100.0;
+        // A browser that does not measure it says no number.
+        self.middle = if off.abs() < 0.5 { off } else { 0.0 };
+    }
+
+    /// The chart's own words. False: so few that the layer over the chart is to write them with its own, and this
+    /// canvas is left blank: one of the whole screen more, wiped and shown with every frame, costs the browser far more.
+    /// `tree`: the page may stamp its tree on it (start-tree.ts), so it is wiped all the same, or each frame's stays.
+    /// `covered`: a picture, a note or a table lies between the two, over the chart's words however few.
+    pub fn draw(&mut self, frame: &Frame, tree: bool, covered: bool) -> bool {
+        let few = frame.texts.len() <= if covered { 0 } else { FEW_WORDS } && frame.icons.is_empty();
+        let blank = few && !tree;
+        if !(blank && self.blank) {
+            self.begin(frame, true);
+        }
+        self.blank = blank;
+        if !few {
+            self.texts(frame, None);
+            self.draw_marks(frame);
+        }
+        !few
+    }
+
+    /// A frame of its own on this canvas — the crosshair's and the scales', or the
+    /// liquidation feed's: its shapes filled here rather than on the GPU, then its text and
+    /// marks. Not `clear`ed, it goes over what the canvas holds. `under`: a chart whose words are written first.
+    pub fn draw_layer(&mut self, under: Option<&Frame>, frame: &Frame, clear: bool) {
+        self.begin(frame, clear);
+        if let Some(chart) = under {
+            self.texts(chart, None);
+        }
+        crate::gl::fill_triangles(&self.ctx, frame, &frame.batches);
+        self.texts(frame, None);
         self.draw_marks(frame);
     }
 
-    /// A frame of its own on this canvas — the liquidation feed's, over the
-    /// chart: its shapes filled here rather than on the GPU, then its text and
-    /// marks. Not `clear`ed, it goes over what the canvas holds, for a picture.
-    pub fn draw_layer(&mut self, frame: &Frame, clear: bool) {
-        self.begin(frame, clear);
-        crate::gl::fill_triangles(&self.ctx, frame);
-        self.texts(frame);
-        self.draw_marks(frame);
+    /// The feed moved, and nothing under it: its pane alone is wiped and drawn again, the lines and the few
+    /// words `over` has there (names by the scale) and then the rows. The words beside it are what costs.
+    pub fn draw_feed(&mut self, under: Option<&Frame>, over: &Frame, feed: &Frame) {
+        self.begin(feed, false);
+        if let Some(pane) = feed.batches.last().and_then(|b| b.clip) {
+            // On whole pixels: short of the words beside the pane, and all of its last row, which a new hit rises from.
+            let dpr = f64::from(feed.dpr);
+            let (up, down) = (|v: f32| (f64::from(v) * dpr).ceil() / dpr, |v: f32| (f64::from(v) * dpr).floor() / dpr);
+            let (x, y) = (up(pane.x + 2.0), up(pane.y + 1.0));
+            let (w, h) = (down(pane.right() - 2.0) - x, up(pane.bottom()) - y);
+            let ctx = &self.ctx;
+            ctx.save();
+            ctx.begin_path();
+            ctx.rect(x, y, w, h);
+            ctx.clip();
+            ctx.clear_rect(x, y, w, h);
+            if let Some(chart) = under {
+                self.texts(chart, Some(pane));
+            }
+            crate::gl::fill_triangles(ctx, over, &over.batches);
+            self.texts(over, Some(pane));
+            ctx.restore();
+        }
+        self.draw_layer(None, feed, false);
     }
 
     /// The canvas at the frame's size and scale, and wiped if `clear`.
@@ -127,35 +191,82 @@ impl TextLayer {
         }
     }
 
-    fn texts(&self, frame: &Frame) {
+    /// The frame's text: what is at the back first, wiped where the candles and all else over it cross it.
+    fn texts(&self, frame: &Frame, pane: Option<Rect>) {
+        self.words(frame, pane, true);
+        if !frame.cut.is_empty() {
+            self.ctx.save();
+            let _ = self.ctx.set_global_composite_operation("destination-out");
+            crate::gl::fill_triangles(&self.ctx, frame, &frame.cut);
+            self.ctx.restore();
+        }
+        self.words(frame, pane, false);
+    }
+
+    /// Those at the back, or those over it. A canvas's state is costly to change — a font is parsed
+    /// again each time it is set, and a clip is a save, a path and a restore — so
+    /// texts in a row under the same clip share it, and a font, alignment or
+    /// colour is set only when it is not the one already in place. With `pane`, those that reach into it alone.
+    fn words(&self, frame: &Frame, pane: Option<Rect>, back: bool) {
         let ctx = &self.ctx;
-        let mut current = (0.0f32, None::<Align>, None::<Baseline>);
+        let mut clip: Option<Rect> = None;
+        // What the canvas holds now; none where a restore may have put back another.
+        let mut size: Option<(f32, bool)> = None;
+        let mut align: Option<Align> = None;
+        let mut baseline: Option<Baseline> = None;
+        let mut color: Option<Color> = None;
         for t in &frame.texts {
-            if let Some(c) = t.clip {
-                ctx.save();
-                ctx.begin_path();
-                ctx.rect(f64::from(c.x), f64::from(c.y), f64::from(c.w), f64::from(c.h));
-                ctx.clip();
+            if t.back != back || pane.is_some_and(|p| t.x < p.x || t.x > p.right() || t.y < p.y - t.size * 0.6 || t.y > p.bottom() + t.size * 0.6) {
+                continue;
             }
-            if t.clip.is_some() || current.0 != t.size {
-                ctx.set_font(&font(t.size, self.bold));
+            // A text whole inside its clip needs none, and each is a save, a path and a restore. A monospace
+            // letter is three fifths of its size wide; round one with a box of its own there is the box's margin too.
+            let (wide, room) = (t.text.len() as f32 * t.size * 0.61, if t.background.is_some() { 10.0 } else { 1.0 });
+            let left = t.x - 0.5 * f32::from(t.align as u8) * wide;
+            let (l, r, top, foot) = (left - room, left + wide + room, t.y - t.size - room, t.y + t.size + room);
+            // One whole outside it is not drawn: a drawing scrolled off the chart has its words still. Any other
+            // letter than a plain one is two bytes or more, so they are never wider than this.
+            if t.clip.is_some_and(|c| r < c.x || l > c.right() || foot < c.y || top > c.bottom()) {
+                continue;
             }
-            if t.clip.is_some() || current.1 != Some(t.align) {
+            let own = t.clip.filter(|c| !t.text.is_ascii() || l < c.x || r > c.right() || top < c.y || foot > c.bottom());
+            if own != clip {
+                if clip.is_some() {
+                    ctx.restore();
+                    (size, align, baseline, color) = (None, None, None, None);
+                }
+                if let Some(c) = own {
+                    ctx.save();
+                    ctx.begin_path();
+                    ctx.rect(f64::from(c.x), f64::from(c.y), f64::from(c.w), f64::from(c.h));
+                    ctx.clip();
+                }
+                clip = own;
+            }
+            if size != Some((t.size, t.bold)) {
+                ctx.set_font(&font(t.size, self.bold || t.bold));
+                size = Some((t.size, t.bold));
+            }
+            if align != Some(t.align) {
                 ctx.set_text_align(match t.align {
                     Align::Left => "left",
                     Align::Center => "center",
                     Align::Right => "right",
                 });
+                align = Some(t.align);
             }
-            if t.clip.is_some() || current.2 != Some(t.baseline) {
+            if baseline != Some(t.baseline) {
                 ctx.set_text_baseline(match t.baseline {
                     Baseline::Top => "top",
                     Baseline::Middle => "middle",
                     Baseline::Bottom => "bottom",
                 });
+                baseline = Some(t.baseline);
             }
-            current = (t.size, Some(t.align), Some(t.baseline));
-            let (x, y) = (f64::from(t.x), f64::from(t.y));
+            // On whole device pixels: a line's height on the price scale is seldom whole, and words set between
+            // two rows of pixels come out soft, smeared over both.
+            let snap = |v: f32| f64::from((v * frame.dpr).round() / frame.dpr);
+            let (x, y) = (snap(t.x), snap(if t.baseline == Baseline::Middle { t.y + self.middle * t.size } else { t.y }));
             if let Some(bg) = t.background {
                 let width = ctx.measure_text(&t.text).map_or(0.0, |m| m.width());
                 let left = match t.align {
@@ -169,15 +280,26 @@ impl TextLayer {
                     Baseline::Middle => y - height / 2.0,
                     Baseline::Bottom => y - height + 2.0,
                 };
+                // A soft box (a position's) has more room and soft corners: drawn as two crossed
+                // rectangles, a corner's pixels short. A plain one is a rectangle.
                 ctx.set_fill_style_str(&bg.css());
-                ctx.fill_rect(left - 3.0, top, width + 6.0, height);
+                if t.soft {
+                    let (l, tp, w, h) = (left - 7.0, top - 2.0, width + 14.0, height + 4.0);
+                    ctx.fill_rect(l + 2.0, tp, w - 4.0, h);
+                    ctx.fill_rect(l, tp + 2.0, w, h - 4.0);
+                } else {
+                    ctx.fill_rect(left - 3.0, top, width + 6.0, height);
+                }
+                color = Some(bg);
             }
-            ctx.set_fill_style_str(&t.color.css());
+            if color != Some(t.color) {
+                ctx.set_fill_style_str(&t.color.css());
+                color = Some(t.color);
+            }
             let _ = ctx.fill_text(&t.text, x, y);
-            if t.clip.is_some() {
-                ctx.restore();
-                current = (0.0, None, None);
-            }
+        }
+        if clip.is_some() {
+            ctx.restore();
         }
     }
 }

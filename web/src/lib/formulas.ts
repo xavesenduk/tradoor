@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Frost Script: the reader's own indicators, written in tradoor's small language
  * (crates/frost-script). Only an account writes them — signed in with Telegram — and
@@ -16,6 +19,7 @@ import { createSignal } from 'solid-js';
 import { call } from '../engine/client';
 import type { FormulaDescription, FormulaRun, StudyDefinition } from '../engine/protocol';
 import { api, type CommunityScript, type Script, type ScriptPreview } from './api';
+import { errorText } from './error-text';
 import { identity, session } from './owner';
 import { readJson, writePref } from './prefs';
 import { noteUsername, username } from './username';
@@ -74,7 +78,10 @@ export async function deleteFormula(id: string): Promise<void> {
 }
 
 export const kindOf = (f: Pick<Formula, 'id'>): string => `fx-${f.id}`;
+
 export const isFormulaKind = (kind: string): boolean => kind.startsWith('fx-');
+/** One of tradoor's own scripts (lib/formula-sources BUILT_IN): shown and starred as a built-in indicator, with no author's mark. */
+export const isOurs = (kind: string): boolean => isFormulaKind(kind) && kind.includes('.');
 
 // ---------------------------------------------------------------- the Community
 
@@ -98,7 +105,7 @@ export function loadCommunity(): Promise<void> {
       listedAt = Date.now();
     })
     .catch((e: unknown) => {
-      setCommunityError(e instanceof Error ? e.message : String(e));
+      setCommunityError(errorText(e));
     })
     .finally(() => {
       listing = null;
@@ -111,14 +118,14 @@ export function loadCommunity(): Promise<void> {
 const [shared, setShared] = createSignal<ReadonlyMap<string, Formula | 'gone'>>(new Map());
 const asked = new Set<string>();
 
-function readShared(id: string): void {
-  if (asked.has(id)) return;
+function readShared(id: string): Promise<void> {
+  if (asked.has(id)) return Promise.resolve();
   asked.add(id);
-  api
-    .communityScript(id)
+  // An id with a dot is one of tradoor's own (lib/formula-sources BUILT_IN), never the server's.
+  return (id.includes('.') ? import('./formula-sources').then((m) => m.builtIn(id)) : api.communityScript(id))
     .then((s): Formula => ({ id: s.id, name: s.name, source: s.source, checks: true, updated: s.updated, removed: false, why: null, public: true, about: s.about, preview: s.preview, by: s.username }))
     .then(
-      (f) => setShared((m) => new Map(m).set(id, f)),
+      (f) => void setShared((m) => new Map(m).set(id, f)),
       (e: unknown) => {
         // Not found: made private or removed. Out of reach: asked again on the next page.
         if ((e as { status?: number }).status === 404) setShared((m) => new Map(m).set(id, 'gone'));
@@ -127,13 +134,13 @@ function readShared(id: string): void {
     );
 }
 
-/** A script by its kind: the reader's own, or someone's public one, read the first time it is asked for. */
+/** A script by its kind: the reader's own, someone's public one or tradoor's, read the first time it is asked for. */
 export function formulaOf(kind: string): Formula | undefined {
   const own = list().find((f) => kindOf(f) === kind);
   if (own || !isFormulaKind(kind)) return own;
   const id = kind.slice(3);
   const got = shared().get(id);
-  if (got === undefined) readShared(id);
+  if (got === undefined) void readShared(id);
   return got === 'gone' ? undefined : got;
 }
 
@@ -156,7 +163,7 @@ export function formulaRuns(studies: string): FormulaRun[] {
       // One the moderator removed runs for no one, its author included.
       if (!f || f.removed) return [];
       // A shared script says whose it is, on every chart it is on.
-      const author = f.by ?? (f.public ? username() : null);
+      const author = isOurs(kind!) ? null : (f.by ?? (f.public ? username() : null));
       const numbers = numberSettings(f.source);
       const shown = params.filter((_, i) => numbers[i] ?? true);
       return [{ id, label: [f.name, ...shown].join(' ') + (author ? ` · @${author}` : ''), source: f.source, inputs: params.map(Number) }];
@@ -169,7 +176,7 @@ export function describe(source: string): Promise<FormulaDescription> {
   let answer = checked.get(source);
   if (!answer) {
     if (checked.size > 40) checked.clear();
-    answer = call('formulaDescribe', { source }).catch((e): FormulaDescription => ({ ok: false, line: 0, col: 0, message: e instanceof Error ? e.message : String(e) }));
+    answer = call('formulaDescribe', { source }).catch((e): FormulaDescription => ({ ok: false, line: 0, col: 0, message: errorText(e) }));
     checked.set(source, answer);
   }
   return answer;
@@ -177,6 +184,7 @@ export function describe(source: string): Promise<FormulaDescription> {
 
 /** As a study definition, for its settings: each setting a parameter. */
 export async function formulaDefinition(kind: string): Promise<StudyDefinition | null> {
+  if (kind.includes('.')) await readShared(kind.slice(3));
   const f = formulaOf(kind);
   if (!f) return null;
   const d = await describe(f.source);
@@ -196,7 +204,7 @@ export async function formulaDefinition(kind: string): Promise<StudyDefinition |
     }
   };
   const params = d.ok ? d.inputs.map((i) => ({ name: i.name, default: i.default, min: range(i)[0], max: range(i)[1], step: i.kind === 'number' ? i.step : 1, kind: i.kind, options: i.options })) : [];
-  return { kind, short: f.name, group: d.ok && d.ownPane ? 'formula' : 'price', params };
+  return { kind, short: f.name, group: d.ok && d.ownPane ? 'formula' : 'price', params, behind: d.ok && d.behind };
 }
 
 /** Its settings' labels, as the formula writes them. */

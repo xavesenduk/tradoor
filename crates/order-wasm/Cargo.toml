@@ -1,0 +1,65 @@
+[package]
+name = "tradoor-order-wasm"
+description = "The order core for the browser, a module for each exchange: one call of JSON, with no imports, run in the trade worker."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tradoor-order = { path = "../order" }
+
+[features]
+checks = ["tradoor-order/checks"]
+
+# The modules: examples to cargo, so that all of them are made of the one library.
+[[example]]
+name = "order-binance"
+path = "modules/binance.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-bingx"
+path = "modules/bingx.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-bitget"
+path = "modules/bitget.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-bitunix"
+path = "modules/bitunix.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-bybit"
+path = "modules/bybit.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-gate"
+path = "modules/gate.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-hyperliquid"
+path = "modules/hyperliquid.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-lighter"
+path = "modules/lighter.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-okx"
+path = "modules/okx.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "order-checks"
+path = "modules/checks.rs"
+crate-type = ["cdylib"]
+required-features = ["checks"]

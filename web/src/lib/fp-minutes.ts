@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The footprint as a browser records it: trades bucketed by the minute they
  * printed in and the price level they fell on, bought and sold apart — what the
@@ -28,6 +31,39 @@ export function levelFor(price: number, decimals: number): number {
   const power = 10 ** Math.floor(Math.log10(raw));
   const head = raw / power;
   return (head >= 5 ? 5 : head >= 2 ? 2 : 1) * power;
+}
+
+/**
+ * Trades of one time and side are one order that took several resting ones, and
+ * the whole of it is what its size is judged by, as the server does (sizes.rs,
+ * `Joiner`). Those worth `least` dollars or more are given on, trade by trade,
+ * once a later trade shows them to be over.
+ */
+export class LargeOrders {
+  private at = 0;
+  private sides: [number, number][][] = [[], []];
+
+  constructor(
+    private readonly least: number,
+    private readonly give: (time: number, price: number, qty: number, buy: boolean) => void,
+  ) {}
+
+  add(time: number, price: number, qty: number, buy: boolean): void {
+    // One stamped before those held came late, and is an order of its own.
+    if (time < this.at) return this.over(time, buy, [[price, qty]]);
+    if (time > this.at) {
+      const [bought, sold] = this.sides;
+      this.sides = [[], []];
+      this.over(this.at, true, bought!);
+      this.over(this.at, false, sold!);
+      this.at = time;
+    }
+    this.sides[buy ? 0 : 1]!.push([price, qty]);
+  }
+
+  private over(time: number, buy: boolean, trades: [number, number][]): void {
+    if (trades.reduce((usd, [price, qty]) => usd + price * qty, 0) >= this.least) for (const [price, qty] of trades) this.give(time, price, qty, buy);
+  }
 }
 
 /** Trades of one market as they come, by minute. */

@@ -1,40 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The shell: a command bar, the workspace, a status line, and the dialogs.
  * Keyboard shortcuts go to the focused panel.
  */
+import { Brand } from '../components/Brand';
+import { actionAt, keyFor, keyLabel } from '../lib/keys';
+import { scaleAs } from '../lib/price-scale';
+import { drawFavs, FavBar, favsOnChart, hideRail, railHidden } from '../panels/RailFrame';
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { onOldBlack } from '../lib/old-black';
 import { lazy } from '../lib/lazy';
 import type { Command } from '../components/CommandPalette';
-import { NoteInput } from '../components/NoteInput';
 import { lastPrice, onEngineFailure, send } from '../engine/client';
 import { api } from '../lib/api';
 import { deviceZone, formatClock, LOCAL_ZONE, offsetMinutes, timeZone, zoneLabel } from '../lib/timezone';
-import { MARK_ORDER, MARKS, markSpec } from '../lib/exchange-marks';
 import { useDismiss } from '../lib/dismiss';
 import { Icon } from '../lib/icons';
 import { tabTitle } from '../lib/tab-title';
-import { CHART_THEME, FONT_BOLD, FONT_PX, SCHEME, TEXT_SCALE, UI_THEME } from '../lib/theme';
-import { stepTimeframe, TIMEFRAMES } from '../lib/timeframes';
-import { showAlertsPanel, startAlerts, unread } from '../lib/alerts';
+import { CHART_THEME, FONT_BOLD, FONT_PX, MIXED, readableOn, SCHEME, TEXT_SCALE, UI_THEME } from '../lib/theme';
+import { allTimeframes, stepTimeframe, tfLabel } from '../lib/timeframes';
+import { tfSay } from '../lib/timeframe-say';
+import { loadMarks } from '../lib/exchanges';
+import { pageOnlyAlerts, showAlertsPanel, startAlerts, unread } from '../lib/alerts';
 import { Toasts } from '../components/Toasts';
 import { toast } from '../lib/toasts';
 import { session, takeNotice } from '../lib/owner';
-import { readPref, writePref } from '../lib/prefs';
 import { insertMarket, isSection, visible } from '../lib/watchlist';
 import { referralCard, startReferral } from '../lib/referral';
+import { readPref } from '../lib/prefs';
+import { promo, promoVisible, startPromos } from '../lib/promo';
 import { editing, loadFormulas, setEditing } from '../lib/formulas';
+import { noteAccount } from '../lib/username';
 import { watchAnnouncements } from '../lib/announcement';
 import { AnnouncementBar } from '../components/AnnouncementBar';
-import { online, tellPresence } from '../lib/presence';
+import { PartnerTurn } from '../components/PartnerTurn';
+import { devUnread, online, tellPresence } from '../lib/presence';
 import { Layout, panelTitle } from '../workspace/Layout';
 import { ChartPanel } from '../panels/ChartPanel';
-import { addPanel, LINK_COLORS, newPanel, PANEL_TITLE, PANEL_TYPES, removePanel, tabsOf, TPO_SPLITS, type ChartPanelState, type DropZone, type LayoutNode, type Panel, type PanelType, type WatchlistPanelState } from '../workspace/model';
+import { addPanel, LINK_COLORS, newPanel, PANEL_TITLE, PANEL_TYPES, removePanel, shares, tabsOf, TPO_SPLITS, type ChartPanelState, type DropZone, type LayoutNode, type Panel, type PanelType, type WatchlistPanelState } from '../workspace/model';
 import {
+  desktopKey,
   detached,
   doc,
   focusedPanel,
   focusPanel,
   marketOf,
+  minimapOn,
   patchPanel,
   resetWorkspace,
   saveNow,
@@ -43,30 +56,39 @@ import {
   setPanelMarket,
   setLinkMarket,
   setPanelTimeframe,
+  switchMinimap,
   syncWithServer,
   targetChart,
   timeframeOf,
   toggleMaximized,
   update,
 } from '../workspace/store';
-import { CAPTURE_KEY, chartControllers, closeOverlay, covered, cycleMagnet, isTypingTarget, journalOpen, MAGNET_KEY, mobile, mobileMenu, overlay, panelSteps, setJournalOpen, setOverlay, setTrainingOpen, TOOL_KEYS, TRAINING_CHART, trainingOpen } from './ui';
-import { tl } from '../lib/i18n';
+import { chartControllers, closeOverlay, covered, cycleMagnet, idle, isTypingTarget, journalOpen, linked, mobile, mobileMenu, overlay, panelSteps, ready, setJournalOpen, setOverlay, setTrainingOpen, TRAINING_CHART, trainingOpen } from './ui';
+import { tl, tlf, tlx } from '../lib/i18n';
 
 // Dialogs opened now and then load when first opened: nobody needs them to see a chart.
+const TradeTop = lazy(() => import('../trade/TradeTop'));
 const SymbolSearch = lazy(() => import('../components/SymbolSearch').then((m) => ({ default: m.SymbolSearch })));
 const Help = lazy(() => import('../components/Help').then((m) => ({ default: m.Help })));
 const CommandPalette = lazy(() => import('../components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
 const IndicatorPicker = lazy(() => import('../components/IndicatorPicker').then((m) => ({ default: m.IndicatorPicker })));
 const FormulaEditor = lazy(() => import('../components/FormulaEditor').then((m) => ({ default: m.FormulaEditor })));
-const Messenger = lazy(() => import('../components/Messenger').then((m) => ({ default: m.Messenger })));
+const messenger = () => import('../components/Messenger');
+const Messenger = lazy(() => messenger().then((m) => ({ default: m.Messenger })));
+/** Its code and its last messages, read before it is opened. */
+const warmMessenger = () => void (messengerOpen() || messenger().then((m) => m.warm(), () => undefined));
 const Settings = lazy(() => import('../components/Settings').then((m) => ({ default: m.Settings })));
 const LayoutPicker = lazy(() => import('../components/LayoutPicker').then((m) => ({ default: m.LayoutPicker })));
+const Desktops = lazy(() => import('../components/Desktops').then((m) => ({ default: m.Desktops })));
 const LayoutsMenu = lazy(() => import('../components/LayoutsMenu').then((m) => ({ default: m.LayoutsMenu })));
 const TpoSettings = lazy(() => import('../components/TpoSettings').then((m) => ({ default: m.TpoSettings })));
 const ReferralDialog = lazy(() => import('../components/Referrals').then((m) => ({ default: m.ReferralDialog })));
 const ReferralCard = lazy(() => import('../components/Referrals').then((m) => ({ default: m.ReferralCard })));
+const PromoCard = lazy(() => import('../components/PromoCard').then((m) => ({ default: m.PromoCard })));
 const Journal = lazy(() => import('../journal/Journal').then((m) => ({ default: m.Journal })));
 const Training = lazy(() => import('../training/Training').then((m) => ({ default: m.Training })));
+const NoteInput = lazy(() => import('../components/NoteInput').then((m) => ({ default: m.NoteInput })));
+ready(SymbolSearch, Settings, CommandPalette, IndicatorPicker, Help, LayoutPicker, LayoutsMenu, TpoSettings, NoteInput);
 
 
 function addNear(type: PanelType, zone: DropZone): void {
@@ -93,18 +115,19 @@ function commands(): Command[] {
   const list: Command[] = [];
   if (focus && focus.type !== 'watchlist') {
     list.push({ group: 'Panel', label: 'Change symbol…', hint: 'a–z', run: () => setOverlay({ kind: 'symbol', panelId: focus.id, initial: '' }) });
-    for (const tf of TIMEFRAMES) list.push({ group: 'Timeframe', label: tf.name, hint: tf.label, run: () => setPanelTimeframe(focus.id, tf.value) });
+    for (const tf of allTimeframes(doc.customTimeframes)) list.push({ group: 'Timeframe', label: tfSay(tf), hint: tfLabel(tf), run: () => setPanelTimeframe(focus.id, tf) });
   }
   if (focus?.type === 'chart') {
     const chart = focus;
     list.push(
       { group: 'Chart', label: 'Add indicator…', run: () => setOverlay({ kind: 'indicators', panelId: chart.id }) },
-      { group: 'Chart', label: chart.log ? 'Linear price scale' : 'Logarithmic price scale', run: () => patchPanel(chart.id, { log: !chart.log }) },
+      { group: 'Chart', label: chart.log ? 'Linear price scale' : 'Logarithmic price scale', run: () => patchPanel(chart.id, scaleAs(chart.log ? 'regular' : 'log')) },
+      { group: 'Chart', label: chart.invert ? 'Price scale the right way up' : 'Invert price scale', hint: keyLabel('invert'), run: () => patchPanel(chart.id, { invert: !chart.invert }) },
       { group: 'Chart', label: 'Reset chart view', run: () => chartControllers.get(chart.id)?.resetView() },
       { group: 'Chart', label: 'Show all loaded history', run: () => chartControllers.get(chart.id)?.showRange(null) },
       { group: 'Chart style', label: 'Candles', run: () => patchPanel(chart.id, { tpo: '' }) },
       { group: 'Chart style', label: 'TPO settings…', run: () => setOverlay({ kind: 'tpoSettings', panelId: chart.id }) },
-      ...TPO_SPLITS.map((split) => ({ group: 'Chart style', label: `TPO — ${split.label}`, run: () => patchPanel(chart.id, { tpo: split.value }) })),
+      ...TPO_SPLITS.map((split) => ({ group: 'Chart style', label: `TPO — ${tl(split.label)}`, run: () => patchPanel(chart.id, { tpo: split.value }) })),
     );
   }
   const zones: [DropZone, string][] = [
@@ -115,19 +138,21 @@ function commands(): Command[] {
   for (const type of PANEL_TYPES) for (const [zone, where] of zones) list.push({ group: 'New panel', label: `${tl(PANEL_TITLE[type])} — ${tl(where)}`, run: () => addNear(type, zone) });
   if (focus) {
     list.push({ group: 'Link', label: 'Unlink this panel', run: () => setPanelLink(focus.id, null) });
-    for (const color of LINK_COLORS) list.push({ group: 'Link', label: `Link this panel to ${color}`, run: () => setPanelLink(focus.id, color) });
-    list.push({ group: 'Panel', label: `Close ${panelTitle(focus)}`, run: () => update((d) => removePanel(d, focus.id)) });
+    for (const color of LINK_COLORS) list.push({ group: 'Link', label: tlf('Link this panel to {0}', tlx('color', color)), run: () => setPanelLink(focus.id, color) });
+    list.push({ group: 'Panel', label: tlf('Close {0}', panelTitle(focus)), run: () => update((d) => removePanel(d, focus.id)) });
   }
   list.push(
     { group: 'App', label: 'Settings and colours…', run: () => setOverlay({ kind: 'settings' }) },
     { group: 'App', label: 'Frost Script — write an indicator of your own', run: () => setEditing({ panelId: targetChart()?.id }) },
+    { group: 'App', label: railHidden() ? 'Show drawing tools' : 'Hide drawing tools', hint: keyLabel('rail'), run: () => hideRail(!railHidden()) },
+    { group: 'App', label: minimapOn() ? 'Hide the minimap' : 'Minimap: see where you are in the history and jump to a date', run: () => switchMinimap() },
     { group: 'App', label: 'Keyboard shortcuts', hint: '?', run: () => setOverlay({ kind: 'help' }) },
-    { group: 'App', label: 'Partners — Lighter, Nado, Bybit and Binance', run: () => setOverlay({ kind: 'referrals' }) },
+    { group: 'App', label: 'Support tradoor', run: () => setOverlay({ kind: 'referrals' }) },
     {
       group: 'App',
       label: 'Reset workspace to default',
       run: () => {
-        if (confirm('Replace this workspace with the default layout?')) resetWorkspace();
+        if (confirm(tl('Replace this workspace with the default layout?'))) resetWorkspace();
       },
     },
   );
@@ -155,51 +180,66 @@ function stepWatchlist(panel: Panel, step: number): boolean {
   return true;
 }
 
+/** The chart keys act on: training's while it is open. */
+const inUse = (chart: ChartPanelState | null) => chartControllers.get(trainingOpen() ? TRAINING_CHART : (chart?.id ?? ''));
+
+/** Ctrl+V pressed over the charts, until the browser hands over what is on the clipboard: a picture there goes on
+ *  the chart in use, before the drawing copied last. One that hands over nothing leaves the drawing a moment later. */
+let pasting: ReturnType<typeof setTimeout> | undefined;
+function paste(file?: File): void {
+  clearTimeout(pasting);
+  pasting = undefined;
+  const focus = focusedPanel();
+  const control = inUse(focus?.type === 'chart' ? focus : targetChart());
+  if (file) control?.addPicture(file);
+  else control?.paste();
+}
+function onPaste(e: ClipboardEvent): void {
+  if (!pasting && (journalOpen() || overlay() || isTypingTarget(e.target))) return;
+  const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
+  // From a browser's own menu there is no drawing to paste, only what is on the clipboard.
+  if (file || pasting) paste(file);
+}
+
 function onKeyDown(e: KeyboardEvent): void {
   // The journal over the charts keeps the keys to itself.
   if (journalOpen()) return;
   // The training view's chart takes the drawing keys; the workspace's wait behind it.
   const training = trainingOpen();
-  const inUse = (chart: ChartPanelState | null) => chartControllers.get(training ? TRAINING_CHART : (chart?.id ?? ''));
-  if (!training && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  if (!training && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     setOverlay(overlay()?.kind === 'palette' ? null : { kind: 'palette' });
     return;
   }
-  // Alt + a letter: a drawing tool on the chart in use, or the magnet.
-  if (e.altKey && !e.ctrlKey && !e.metaKey && !overlay() && !isTypingTarget(e.target)) {
-    // The physical key; some input sources report only the letter.
-    const code = e.code || (/^[a-z]$/i.test(e.key) ? `Key${e.key.toUpperCase()}` : '');
-    if (code === MAGNET_KEY) {
-      e.preventDefault();
-      cycleMagnet();
-      return;
-    }
-    const kind = TOOL_KEYS[code];
+  // Alt + a digit: that desktop.
+  if (!training && !overlay() && !isTypingTarget(e.target) && desktopKey(e)) return;
+  // The keys of Settings, Shortcuts: a drawing tool on the chart in use, or one of the page's own.
+  const action = overlay() || isTypingTarget(e.target) ? undefined : actionAt(e);
+  if (action) {
     const focus = focusedPanel();
-    const control = inUse(focus?.type === 'chart' ? focus : targetChart());
-    // The chart in use alone, and back; with one thing on screen there is nothing to fill.
-    if (code === 'Enter' || code === 'NumpadEnter') {
-      const chart = focus?.type === 'chart' ? focus : targetChart();
-      if (chart && !mobile() && doc.root.kind === 'split') {
-        e.preventDefault();
-        toggleMaximized(chart.id);
-      }
-      return;
-    }
-    // A picture of the chart in use: shift saves the file instead of copying.
-    if (code === CAPTURE_KEY && control) {
+    const chart = focus?.type === 'chart' ? focus : targetChart();
+    const control = inUse(chart);
+    const does: Record<string, false | undefined | null | (() => void)> = {
+      magnet: cycleMagnet,
+      rail: !mobile() && (() => hideRail(!railHidden())),
+      // The chart in use alone, and back; with one thing on screen there is nothing to fill.
+      alone: chart && !mobile() && doc.root.kind === 'split' && (() => toggleMaximized(chart.id)),
+      // The chart in use back to its last bars, every axis autoscaling.
+      reset: control && (() => control.resetView()),
+      invert: chart && (() => patchPanel(chart.id, { invert: !chart.invert })),
+      // A picture of the chart in use: shift saves the file instead of copying.
+      picture: control && (() => control.capture(e.shiftKey && !keyFor('picture').includes('shift') ? 'save' : 'copy')),
+      pictureSave: control && (() => control.capture('save')),
+      pictureLink: control && (() => control.capture('link')),
+    };
+    const run = action in does ? does[action] : control && (() => control.tool(action));
+    if (run) {
       e.preventDefault();
-      control.capture(e.shiftKey);
-      return;
-    }
-    if (kind && control) {
-      e.preventDefault();
-      control.tool(kind);
+      run();
       return;
     }
   }
-  // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: undo and redo drawings on the chart in use.
+  // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: undo and redo drawings, and indicators taken off, on the chart in use.
   const mod = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
   if (mod && !e.altKey && (k === 'z' || k === 'y') && !overlay() && !isTypingTarget(e.target)) {
@@ -212,6 +252,15 @@ function onKeyDown(e: KeyboardEvent): void {
     }
     return;
   }
+  // Ctrl+C / Ctrl+V: the selected drawing copied, and put on the chart in use.
+  // Text selected on the page is copied as ever.
+  if (mod && !e.altKey && !e.shiftKey && (k === 'c' || k === 'v') && !overlay() && !isTypingTarget(e.target) && !getSelection()?.toString()) {
+    const focus = focusedPanel();
+    const control = inUse(focus?.type === 'chart' ? focus : targetChart());
+    if (k === 'c') control?.copySelected() && e.preventDefault();
+    else pasting = setTimeout(paste, 200);
+    return;
+  }
   // Ctrl+S is the browser's "save this page", which is never what is meant
   // here and drops a half-page of HTML in the downloads. The workspace saves
   // itself; the key brings that forward, and the footer says it happened.
@@ -221,7 +270,22 @@ function onKeyDown(e: KeyboardEvent): void {
     return;
   }
   // Dialogs own the keyboard while open; modifiers belong to the browser.
-  if (overlay() || e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
+  const open = overlay();
+  if (open) {
+    // Letters typed while the symbol search is still coming join its query: its
+    // box takes them once it is there, and before that the first letter's search
+    // opens with them (it reads `initial` as it is made), so "eth" is never just "E".
+    if (open.kind === 'symbol' && e.key.length === 1) {
+      const box = document.querySelector<HTMLInputElement>('.dialog input.q');
+      if (box) box.focus();
+      else {
+        e.preventDefault();
+        open.initial += e.key.toUpperCase();
+      }
+    }
+    return;
+  }
   if (e.key === '?') {
     e.preventDefault();
     setOverlay({ kind: 'help' });
@@ -249,7 +313,9 @@ function onKeyDown(e: KeyboardEvent): void {
   }
   if (panel.type !== 'watchlist' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     e.preventDefault();
-    setPanelTimeframe(panel.id, stepTimeframe(timeframeOf(panel), e.key === 'ArrowLeft' ? -1 : 1));
+    // The favourites, as the chart's bar has them; every one where none is starred.
+    const list = doc.timeframes.length ? doc.timeframes : allTimeframes(doc.customTimeframes);
+    setPanelTimeframe(panel.id, stepTimeframe(timeframeOf(panel), e.key === 'ArrowLeft' ? -1 : 1, list));
     return;
   }
   // Letters only: typing a ticker opens the search with that letter already in it.
@@ -260,9 +326,29 @@ function onKeyDown(e: KeyboardEvent): void {
 }
 
 function applyTheme(): void {
-  // The marks travel from here so the worker does not carry their artwork.
-  send({ t: 'marks', list: MARK_ORDER.map((id, index) => ({ index, box: MARKS[id].box, spec: markSpec(MARKS[id]) })) });
+  // The marks travel from here so the worker does not carry their artwork, and come a moment after the page.
+  void loadMarks().then(({ MARK_ORDER, MARKS, markSpec }) => send({ t: 'marks', list: MARK_ORDER.map((id, index) => ({ index, box: MARKS[id].box, spec: markSpec(MARKS[id]) })) }));
   for (const t of CHART_THEME) createEffect(() => send({ t: 'theme', key: t.name, value: doc.theme[t.name] ?? t.value }));
+  // A workspace stored on a theme since lifted off pure black (Cobalt Night, Bybit) moves once, every
+  // desktop on it; the palettes are fetched only then, and nothing is saved where nothing moved.
+  createEffect(() => {
+    if (!onOldBlack(doc.theme) && !doc.desktops.some((d) => onOldBlack(d.theme))) return;
+    void import('../lib/black-moves').then(({ fromOldBlack }) => {
+      const moves = (t: Record<string, string> | undefined) => !!t && fromOldBlack(t) !== t;
+      if (moves(doc.theme) || doc.desktops.some((d) => moves(d.theme))) update((d) => {
+        d.theme = fromOldBlack(d.theme);
+        for (const k of d.desktops) if (k.theme) k.theme = fromOldBlack(k.theme);
+      });
+    });
+  });
+  // A study's up and down: the page's where either candle colour is lost on the chart (white on white), else the candles'.
+  createEffect(() => {
+    const chart = (name: string) => doc.theme[name] ?? CHART_THEME.find((t) => t.name === name)!.value;
+    const page = (name: string) => doc.theme[name] ?? UI_THEME.find((t) => t.name === name)!.value;
+    const lost = ['bull', 'bear'].some((name) => !readableOn(chart(name), chart('background')));
+    send({ t: 'theme', key: 'studyUp', value: lost ? page('ui.bull') : chart('bull') });
+    send({ t: 'theme', key: 'studyDown', value: lost ? page('ui.bear') : chart('bear') });
+  });
   // The zone's offset, again every minute: daylight saving moves it under a running page.
   createEffect(() => {
     const zone = timeZone();
@@ -279,14 +365,36 @@ function applyTheme(): void {
     const scale = Number(doc.theme[TEXT_SCALE.name]);
     root.style.fontSize = scale >= 0.8 && scale <= 1.6 && scale !== 1 ? `${scale * 16}px` : '';
     root.toggleAttribute('data-bold', doc.theme[FONT_BOLD.name] === '1');
+    // A light page mixes its faint text darker (styles.css): grey on white read as nothing.
+    root.toggleAttribute('data-light', doc.theme[SCHEME.name] === 'light');
   });
-  for (const t of [...UI_THEME, SCHEME]) {
+  for (const t of [...UI_THEME, SCHEME, ...MIXED]) {
     createEffect(() => {
       const value = doc.theme[t.name];
       if (value) document.documentElement.style.setProperty(t.css, value);
       else document.documentElement.style.removeProperty(t.css);
     });
   }
+  // A chart lighter or darker than the page around it (a white chart on a dark page): its legends take the chart's colours.
+  createEffect(() => {
+    const root = document.documentElement;
+    const value = (name: string) => doc.theme[name] ?? [...CHART_THEME, ...UI_THEME].find((t) => t.name === name)?.value ?? '#000000';
+    const light = (hex: string) => {
+      const n = parseInt(hex.slice(1, 7), 16);
+      return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) > 140;
+    };
+    const chart = value('background');
+    const differs = light(chart) !== light(value('ui.surface'));
+    root.toggleAttribute('data-chart-light', differs && light(chart));
+    root.toggleAttribute('data-chart-dark', differs && !light(chart));
+    if (differs) {
+      root.style.setProperty('--chart-bg', chart);
+      root.style.setProperty('--chart-border', value('border'));
+    } else {
+      root.style.removeProperty('--chart-bg');
+      root.style.removeProperty('--chart-border');
+    }
+  });
 }
 
 function Health() {
@@ -315,7 +423,7 @@ function Health() {
       <span class="health" classList={{ bull: state() === 'ok', warn: state() === 'db', bear: state() === 'down', dim: state() === 'checking' }}>
         <Icon name="server" size={12} />
       </span>
-      <span>{state() === 'down' ? 'OFFLINE' : state() === 'db' ? 'NO DB' : 'SERVER'}</span>
+      <span>{state() === 'down' ? tl('OFFLINE') : state() === 'db' ? tl('NO DB') : tl('SERVER')}</span>
     </span>
   );
 }
@@ -325,7 +433,7 @@ function Clock() {
   const timer = setInterval(() => setNow(Date.now()), 1000);
   onCleanup(() => clearInterval(timer));
   return (
-    <span class="item num" data-tip={`Times are shown in ${timeZone() === LOCAL_ZONE ? `your local time (${deviceZone()})` : timeZone()} — change it in Settings`}>
+    <span class="item num" data-tip={tlf('Times are shown in {0} — change it in Settings', timeZone() === LOCAL_ZONE ? tlf('your local time ({0})', deviceZone()) : timeZone())}>
       <span class="dim">{zoneLabel()}</span>
       <span>{formatClock(now())}</span>
     </span>
@@ -339,8 +447,10 @@ function LayoutIcon() {
     const walk = (n: LayoutNode, x: number, y: number, w: number, h: number) => {
       if (n.kind === 'tabs') return void out.push([x, y, w, h, doc.panels[n.active]?.type === 'chart']);
       let at = 0;
+      const of = shares(n);
       n.children.forEach((child, i) => {
-        const size = n.sizes[i] ?? 0;
+        const size = of[i]!;
+        if (!size) return;
         if (n.dir === 'row') walk(child, x + at * w, y, size * w, h);
         else walk(child, x, y + at * h, w, size * h);
         at += size;
@@ -367,13 +477,23 @@ const SAVE_TEXT = {
   conflict: 'another tab changed this layout',
 } as const;
 
-/** tradoor messenger, open or not: its panel is loaded the first time it is opened. */
+/** tradoor messenger, open or not. */
 const [messengerOpen, setMessengerOpen] = createSignal(false);
 
+/** The messenger is read this long after the page opens, when the charts have had the line to themselves. */
+const MESSENGER_MS = 6000;
+
 function StatusBar() {
+  onMount(() => {
+    const later = setTimeout(() => idle(warmMessenger), MESSENGER_MS);
+    onCleanup(() => clearTimeout(later));
+  });
   return (
     <footer class="statusbar">
-      <span class="caps">{focusedPanel() ? panelTitle(focusedPanel()!) : 'no panel focused'}</span>
+      <a class="ver" href={`https://github.com/tradoor-terminal/tradoor/releases/tag/v${import.meta.env.VERSION}`} target="_blank" rel="noopener" data-tip="What's new in this release">
+        v{import.meta.env.VERSION}
+      </a>
+      <span class="caps">{focusedPanel() ? panelTitle(focusedPanel()!) : tl('no panel focused')}</span>
       <For
         each={[
           ['a–z', 'symbol'],
@@ -385,26 +505,35 @@ function StatusBar() {
         {([key, label]) => (
           <span class="hint-key">
             <kbd>{key}</kbd>
-            {label}
+            {tlx('status', label!)}
           </span>
         )}
       </For>
       <span class="spacer" />
-      <span classList={{ warn: saveState() === 'local' || saveState() === 'conflict' }}>{SAVE_TEXT[saveState()]}</span>
+      <span classList={{ warn: saveState() === 'local' || saveState() === 'conflict' }}>{tl(SAVE_TEXT[saveState()])}</span>
+      <Show when={!mobile()}>
+        <PartnerTurn />
+      </Show>
       <button
         class="msgr-btn"
         classList={{ on: messengerOpen() }}
         data-tip="tradoor messenger — talk with everyone here"
-        aria-label={`tradoor messenger, ${online()} online`}
+        aria-label={tlf('tradoor messenger, {0} online', online())}
         aria-expanded={messengerOpen()}
+        onPointerEnter={warmMessenger}
         onClick={() => setMessengerOpen((v) => !v)}
       >
         <Icon name="chat" size={13} />
         <span class="dot" aria-hidden="true" />
         <span class="num">{online() || '·'}</span>
         <span class="lbl">{tl('online')}</span>
+        <Show when={devUnread() && !messengerOpen()}>
+          <span class="msgr-new" data-tip="A new message from tradoor's developer" />
+        </Show>
       </button>
-      <a class="dc" href="https://discord.gg/c6hhmvXe" target="_blank" rel="noopener" data-tip="tradoor on Discord — come and talk" aria-label={tl('tradoor on Discord')} />
+      <a class="tg" href="https://t.me/tradoorterminal" target="_blank" rel="noopener" data-tip="tradoor announcements on Telegram" aria-label={tl('tradoor on Telegram')} />
+      <a class="dc" href="https://discord.gg/zCaWsFpXq4" target="_blank" rel="noopener" data-tip="tradoor on Discord — come and talk" aria-label={tl('tradoor on Discord')} />
+      <a class="xc" href="https://x.com/tradoorterminal" target="_blank" rel="noopener" data-tip="tradoor on X" aria-label={tl('tradoor on X')} />
       <a class="gh" href="https://github.com/tradoor-terminal/tradoor" target="_blank" rel="noopener" data-tip="tradoor on GitHub — open source, AGPL-3.0" aria-label={tl('tradoor on GitHub')} />
       <Show when={messengerOpen()}>
         <Messenger onClose={() => setMessengerOpen(false)} />
@@ -423,13 +552,16 @@ function Overlays() {
             return (
               <SymbolSearch
                 initial={o.initial}
-                title={panel?.type === 'watchlist' ? 'Add to watchlist' : 'Symbol'}
+                title={o.title ?? (panel?.type === 'watchlist' ? tl('Add to watchlist') : tl('Symbol'))}
                 current={panel && panel.type !== 'watchlist' ? marketOf(panel) : undefined}
-                ratios={panel?.type !== 'watchlist'}
+                ratios={!o.exchange}
+                exchange={o.exchange}
+                perp={o.perp}
                 timeframe={panel && panel.type !== 'watchlist' ? timeframeOf(panel) : undefined}
                 onClose={closeOverlay}
                 onSelect={(market) => {
                   closeOverlay();
+                  if (o.pick) return o.pick(market);
                   pickMarket(o.panelId, market, o.at);
                 }}
               />
@@ -453,7 +585,9 @@ function Overlays() {
           case 'referrals':
             return <ReferralDialog onClose={closeOverlay} />;
           case 'note':
-            return <NoteInput initial={o.initial} onClose={closeOverlay} onSave={o.save} />;
+            return <NoteInput kind={o.of} onClose={closeOverlay} onSave={o.save} />;
+          case 'view':
+            return o.view();
         }
       }}
     </Show>
@@ -477,12 +611,14 @@ const IS_CRAWLER = /bot\b|crawler|spider|slurp|facebookexternalhit|bingpreview|e
 
 export function App() {
   const [engineError, setEngineError] = createSignal<string | null>(null);
+  /** Nothing pops up over trading: on a desktop with a Trade panel, a tab behind another included, and on every one once a real account is connected in this browser (trade/client keeps the count). */
+  const trading = () => Object.values(doc.panels).some((p) => p.type === 'trade') || Number(readPref('tradeLiveAccounts')) > 0;
   /** The top bar's two layout menus: the saved and recommended layouts, and the charts on screen. */
   const [topMenu, setTopMenu] = createSignal<'layouts' | 'grid' | null>(null);
   useDismiss(topMenu, () => setTopMenu(null));
   const toggle = (menu: 'layouts' | 'grid') => setTopMenu(topMenu() === menu ? null : menu);
   // The engine keeps the charts' crosshairs and time in step itself, as the layout's switches say.
-  createEffect(() => send({ t: 'sync', crosshair: doc.sync.crosshair, time: doc.sync.time }));
+  createEffect(() => send({ t: 'sync', crosshair: doc.sync.crosshair, time: doc.sync.time, zoom: doc.sync.zoom }));
   applyTheme();
   // The chart last used names the browser tab, with its live price. A search
   // engine's crawler keeps the page's own title, which says what the site is.
@@ -490,31 +626,32 @@ export function App() {
   if (!IS_CRAWLER) {
     createEffect(() => {
       const chart = targetChart();
-      document.title = chart ? tabTitle(marketOf(chart), lastPrice(chart.id)) : pageTitle;
+      // A dot first while this tab holds alerts no server weighs: closing it stops them.
+      const held = pageOnlyAlerts() > 0 ? '● ' : '';
+      document.title = held + (chart ? tabTitle(marketOf(chart), lastPrice(chart.id)) : pageTitle);
     });
   }
   onMount(() => {
     const chart = targetChart();
     if (chart) focusPanel(chart.id);
     // A link from Telegram opens its chart once the layout is in; new signals are told as they come.
-    void syncWithServer().then(() => /[?&](signal|market|script|indicator|bt)=/.test(location.search) && void import('../lib/deeplink').then((m) => m.followLink()));
+    void syncWithServer().then(() => linked() && void import('../lib/deeplink').then((m) => m.followLink()));
     startAlerts();
     // Signed out by the server or another browser: said once, with the way back.
     const notice = takeNotice();
     if (notice) toast({ tone: 'info', title: 'Signed out', body: notice, action: () => setOverlay({ kind: 'settings' }) }, 30_000);
-    // Signed in on the old address (public/moved.js marks it): here once more, and the account brings the rest.
-    if (readPref('movedSignedIn') && !session()) {
-      writePref('movedSignedIn', '');
-      toast({ tone: 'info', title: 'tradoor moved to tradoorterminal.com', body: 'Sign in with Telegram again here: your account brings your layouts, drawings, journal and scripts along.', action: () => setOverlay({ kind: 'settings' }) }, 30_000);
-    }
+    // A username that is the Telegram name: a notice, once a day, to change it (lib/username).
+    if (session()) api.account().then((s) => noteAccount(s.account), () => {});
     if (!IS_CRAWLER) {
       tellPresence();
       void loadFormulas();
       watchAnnouncements();
       startReferral();
+      startPromos();
       setTimeout(() => void import('../lib/signal-alerts').then((m) => m.watchSignals()), 4_000);
     }
     addEventListener('keydown', onKeyDown);
+    addEventListener('paste', onPaste);
     addEventListener('contextmenu', onContextMenu);
     // An error nobody caught is said, not swallowed: in an update it also ends
     // the rest of that update, and a phone has no console to read it in.
@@ -536,15 +673,7 @@ export function App() {
   return (
     <div class="shell">
       <header class="topbar">
-        <div class="brand">
-          <svg viewBox="0 0 16 16" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.1">
-            <rect x="1.8" y="3" width="7.6" height="10" rx="1" stroke-opacity="0.8" />
-            <path d="M9.4 3 L13.6 1.2 L13.6 14.8 L9.4 13 Z" fill="currentColor" fill-opacity="0.32" stroke-linejoin="round" />
-            <rect x="3.3" y="7.6" width="1.7" height="3.4" fill="currentColor" stroke="none" />
-            <rect x="6.2" y="5.6" width="1.7" height="5.2" fill="currentColor" stroke="none" />
-          </svg>
-          <span>TRADOOR</span>
-        </div>
+        <Brand />
         <button class="item" data-tip="Commands (/ or Ctrl K)" onClick={() => setOverlay({ kind: 'palette' })}>
           <Icon name="command" size={12} /> <span>{tl('Commands')}</span> <kbd>/</kbd>
         </button>
@@ -555,13 +684,16 @@ export function App() {
           <Icon name="indicators" size={12} /> <span>{tl('Training')}</span>
         </button>
         <span class="layout-at">
-          <button class="item" classList={{ on: topMenu() === 'layouts' }} data-tip={`Layouts: recommended, your own, and as a file — ${doc.name} in use`} onPointerDown={(e) => e.stopPropagation()} onClick={() => toggle('layouts')}>
+          <button class="item" classList={{ on: topMenu() === 'layouts' }} data-tip={tlf('Layouts: recommended, your own, and as a file — {0} in use', doc.name)} onPointerDown={(e) => e.stopPropagation()} onClick={() => toggle('layouts')}>
             <Icon name="layout" size={12} /> <span>{tl('Layouts')}</span>
           </button>
           <Show when={topMenu() === 'layouts'}>
             <LayoutsMenu onClose={() => setTopMenu(null)} />
           </Show>
         </span>
+        <Show when={!mobile()}>
+          <Desktops />
+        </Show>
         <span class="spacer" />
         <span class="layout-at end">
           <button class="item icon" classList={{ on: topMenu() === 'grid' }} data-tip="Charts on screen, and what they keep in step" aria-label={tl('Charts on screen')} onPointerDown={(e) => e.stopPropagation()} onClick={() => toggle('grid')}>
@@ -571,11 +703,20 @@ export function App() {
             <LayoutPicker onClose={() => setTopMenu(null)} />
           </Show>
         </span>
-        <button class="item ref-btn" data-tip="Partners: Lighter, Nado, Bybit and Binance" onClick={() => setOverlay({ kind: 'referrals' })}>
-          <Icon name="gift" size={13} /> <span>{tl('Rewards')}</span>
-        </button>
+        <Show when={Object.values(doc.panels).some((p) => p.type === 'trade')}>
+          <TradeTop />
+        </Show>
         <Health />
-        <button class="item icon alerts-btn" data-tip="Price alerts" onClick={showAlertsPanel}>
+        <Show when={pageOnlyAlerts()}>
+          {(n) => (
+            <button class="item held-alerts" data-tip="These alerts are checked by this browser alone: under 15m, or past what the server weighs for you. Closing the last tradoor tab stops them." onClick={showAlertsPanel}>
+              <span class="dot">●</span>
+              <span class="long">{n() === 1 ? tl('1 alert needs this tab open') : `${n()} ${tl('alerts need this tab open')}`}</span>
+              <span class="short">{n()}</span>
+            </button>
+          )}
+        </Show>
+        <button class="item icon alerts-btn" data-tip="Alerts" onClick={showAlertsPanel}>
           <Icon name="alarm" size={13} />
           <Show when={unread() > 0}>
             <span class="al-badge">{unread()}</span>
@@ -606,14 +747,22 @@ export function App() {
         </Show>
       </main>
       <StatusBar />
+      {/* A phone has its starred tools in the chart's bottom bar instead. */}
+      <Show when={!mobile() && !journalOpen() && favsOnChart() && drawFavs().length > 0}>
+        <FavBar />
+      </Show>
       <Overlays />
       {/* Keyed: opened again on another formula, it starts over on that one. */}
       <Show when={editing()} keyed>
         {(e) => <FormulaEditor id={e.id} seed={e.seed} panelId={e.panelId} />}
       </Show>
       {/* Offered once, and never over a dialog, the phone's menu or the journal. */}
-      <Show when={referralCard() && !overlay() && !mobileMenu() && !journalOpen() && !trainingOpen()}>
+      <Show when={referralCard() && !promoVisible() && !overlay() && !mobileMenu() && !journalOpen() && !trainingOpen() && !trading()}>
         <ReferralCard />
+      </Show>
+      {/* A sponsor's card: one at a time with the support card, whichever came first staying. */}
+      <Show when={(!referralCard() || promoVisible()) && !overlay() && !mobileMenu() && !journalOpen() && !trainingOpen() && !trading() && promo()} keyed>
+        {(p) => <PromoCard promo={p} />}
       </Show>
       <Toasts />
     </div>

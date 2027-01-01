@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The US economic calendar: CPI, PPI, the FOMC and the other releases that move
  * markets, by the reader's clock. The next one stands pinned above with its
@@ -10,7 +13,8 @@ import { arrange, countdown, dayName, isDue, nextOf, shiftDay, surprise } from '
 import { formatDateTime, formatHm, timeZone, zoneLabel } from '../lib/timezone';
 import type { EconPanelState } from '../workspace/model';
 import { patchPanel } from '../workspace/store';
-import { tl } from '../lib/i18n';
+import { tl, tlf } from '../lib/i18n';
+import { Segmented } from '../components/controls';
 
 const SETTLED_MS = 60_000;
 const WAITING_MS = 15_000;
@@ -21,7 +25,7 @@ const SOON_MS = 3_600_000;
 const FRESH_MS = 3_000;
 /** A refresh asks the server again at most this often from one panel; between, it only goes back to now. */
 const REFRESH_MS = 15_000;
-/** How long the server is given to read today before it is asked for the result. */
+/** How long the server is given to read them before it is asked for the result. */
 const READ_MS = 2_500;
 
 const dateKey = (ms: number) => formatDateTime(ms).slice(0, 10);
@@ -32,6 +36,7 @@ const keyOf = (e: EconEvent) => `${e.at}|${e.title}`;
 export function EconPanel(props: { panel: EconPanelState }) {
   const [events, setEvents] = createSignal<EconEvent[] | null>(null);
   const [pending, setPending] = createSignal(0);
+  const [fred, setFred] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [fresh, setFresh] = createSignal<ReadonlySet<string>>(new Set());
   const [now, setNow] = createSignal(Date.now());
@@ -66,6 +71,7 @@ export function EconPanel(props: { panel: EconPanelState }) {
       if (!alive) return;
       setError(null);
       setPending(got.pending);
+      setFred(got.fred);
       const text = JSON.stringify(got.events);
       if (text === answer) return;
       answer = text;
@@ -112,7 +118,7 @@ export function EconPanel(props: { panel: EconPanelState }) {
 
   const [refreshing, setRefreshing] = createSignal(false);
   let refreshed = 0;
-  /** Today read again, and back to now. Pressed again and again, it only goes back to now. */
+  /** The forecasts read again, and back to now. Pressed again and again, it only goes back to now. */
   const refresh = async () => {
     moved = false;
     toNow();
@@ -128,13 +134,13 @@ export function EconPanel(props: { panel: EconPanelState }) {
 
   const when = (e: EconEvent) => {
     const key = dayOf(e);
-    const day = key === today() ? 'Today' : key === shiftDay(today(), 1) ? 'Tomorrow' : dayName(key);
+    const day = key === today() ? tl('Today') : key === shiftDay(today(), 1) ? tl('Tomorrow') : dayName(key);
     return `${day} ${formatHm(e.at)}`;
   };
   const dayHead = (key: string) => (key === today() ? 'Today' : key === shiftDay(today(), 1) ? 'Tomorrow' : key === shiftDay(today(), -1) ? 'Yesterday' : '');
   const tip = (e: EconEvent) => {
     const side = surprise(e.actual, e.forecast);
-    const parts = [e.actual && `Actual ${e.actual}${side > 0 ? ', above forecast' : side < 0 ? ', below forecast' : ''}`, e.forecast && `Forecast ${e.forecast}`, e.previous && `Previous ${e.previous}`].filter(Boolean);
+    const parts = [e.actual && `${tlf('Actual {0}', e.actual)}${side > 0 ? tl(', above forecast') : side < 0 ? tl(', below forecast') : ''}`, e.forecast && tlf('Forecast {0}', e.forecast), e.previous && tlf('Previous {0}', e.previous)].filter(Boolean);
     return [e.title, ...parts].join(' | ');
   };
   const setScope = (value: 'all' | 'core') => patchPanel(props.panel.id, { scope: value });
@@ -160,15 +166,17 @@ export function EconPanel(props: { panel: EconPanelState }) {
         )}
       </Show>
       <div class="toolbar">
-        <button class="tb" classList={{ on: scope() === 'all' }} data-tip="CPI, PPI, the FOMC, jobs, retail sales, PMIs, PCE and GDP" onClick={() => setScope('all')}>
-          {tl('All')}
-        </button>
-        <button class="tb" classList={{ on: scope() === 'core' }} data-tip="Only the three releases markets wait for" onClick={() => setScope('core')}>
-          CPI, PPI, FOMC
-        </button>
+        <Segmented
+          items={[
+            { id: 'all', label: tl('All'), tip: 'CPI, PPI, the FOMC, jobs, retail sales, PMIs, PCE and GDP' },
+            { id: 'core', label: 'CPI, PPI, FOMC', tip: 'Only the three releases markets wait for' },
+          ]}
+          value={scope()}
+          onChange={setScope}
+        />
         <span class="spacer" />
         <Show when={pending() > 0 && events() !== null}>
-          <span class="ec-note">{tl('Reading')} {pending()} {tl('more days')}</span>
+          <span class="ec-note">{tl('Reading the calendar')}</span>
         </Show>
         <button class="iconbtn ec-refresh" classList={{ busy: refreshing() }} data-tip="Refresh, and back to now" aria-label={tl('Refresh, and back to now')} onClick={() => void refresh()}>
           <Icon name="reset" size={13} />
@@ -212,7 +220,7 @@ export function EconPanel(props: { panel: EconPanelState }) {
                 return (
                   <div class="ec-day">
                     <Show when={dayHead(row.key)}>
-                      <b>{dayHead(row.key)}</b>
+                      <b>{tl(dayHead(row.key))}</b>
                     </Show>
                     {dayName(row.key)}
                   </div>
@@ -243,6 +251,15 @@ export function EconPanel(props: { panel: EconPanelState }) {
           </Show>
         </Show>
       </div>
+      <Show when={fred()}>
+        {/* FRED's own words, as its terms ask for them. */}
+        <div class="ec-fred">
+          This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.{' '}
+          <a href="https://fred.stlouisfed.org/docs/api/terms_of_use.html" target="_blank" rel="noopener noreferrer">
+            FRED® API Terms of Use
+          </a>
+        </div>
+      </Show>
     </div>
   );
 }

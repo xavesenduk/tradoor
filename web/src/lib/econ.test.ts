@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
 import type { EconEvent } from './api.ts';
 import { arrange, countdown, dayName, figure, isDue, nextOf, shiftDay, surprise } from './econ.ts';
 
-const event = (at: number, title: string, more: Partial<EconEvent> = {}): EconEvent => ({ at, day: '2026-11-11', title, allDay: false, core: false, actual: null, forecast: null, previous: null, ...more });
+const event = (at: number, title: string, more: Partial<EconEvent> = {}): EconEvent => ({ at, day: '2026-11-11', title, allDay: false, core: false, actual: null, forecast: null, previous: null, awaited: false, ...more });
 
 Deno.test('a figure is read whatever it is written in', () => {
   assertEquals(figure('0.4%'), 0.4);
@@ -30,13 +33,14 @@ Deno.test('a countdown says only as much as it needs', () => {
 });
 
 Deno.test('a release is due from its time until its figure, where one is coming', () => {
-  const figures = event(1_000, 'CPI', { forecast: '0.3%' });
+  const figures = event(1_000, 'CPI', { forecast: '0.3%', awaited: true });
   assertEquals(isDue(figures, 999), false, 'not yet');
   assertEquals(isDue(figures, 2_000), true);
   assertEquals(isDue({ ...figures, actual: '0.4%' }, 2_000), false, 'it is in');
   assertEquals(isDue(figures, 1_000 + 40 * 60_000), true, 'a late figure is still due');
   assertEquals(isDue(figures, 1_000 + 181 * 60_000), false, 'and not for ever');
   assertEquals(isDue(event(1_000, 'Fed Chair Speaks'), 2_000), false, 'a speech has no figure');
+  assertEquals(isDue({ ...figures, awaited: false }, 2_000), false, 'nor is one waited for that nothing tells');
 });
 
 Deno.test('what is next is everything at that time, the core releases first', () => {

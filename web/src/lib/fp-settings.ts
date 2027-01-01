@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The browser footprint recorder's settings, and which markets it can record:
  * the few lines a chart needs to know whether to load the recorder at all
  * (lib/fp-kit), kept apart from it so the main script carries no more.
  */
 import { createSignal } from 'solid-js';
+import { api } from './api';
 import { isRatio, parseMarket } from './markets';
 
 const SETTINGS_KEY = 'tradoor.footprint';
@@ -45,3 +49,19 @@ export const recordable = (market: string): boolean => {
   const venue = parseMarket(market)?.venue;
   return !!venue && venue !== 'index' && !isRatio(market);
 };
+
+/** The markets this server records, asked for once. */
+let recorded: Promise<Map<string, number>> | null = null;
+let recordedKnown: Map<string, number> | null = null;
+/** Of those, the ones whose orders it tells apart by size. */
+export const sizedMarkets = new Set<string>();
+export function recordedMarkets(): Promise<Map<string, number>> {
+  recorded ??= api
+    .footprintMarkets()
+    .then((r) => new Map(r.markets.map((m) => (m.sized && sizedMarkets.add(m.market), [m.market, m.tick]))))
+    .catch(() => new Map<string, number>())
+    .then((m) => (recordedKnown = m));
+  return recorded;
+}
+/** The list, once in: a chart shown again starts from it rather than from none. */
+export const recordedNow = (): Map<string, number> | null => recordedKnown;

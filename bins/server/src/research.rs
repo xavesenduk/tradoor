@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! `tradoor-server signal-research out.jsonl`
 //!
 //! The screener's four-hour rules (`drives`) replayed over a long history of
@@ -9,6 +12,7 @@
 //! without running the screener again. Reads the exchanges' public klines
 //! only; needs no database.
 
+use tradoor_limits::Limited;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -118,7 +122,7 @@ async fn history(http: &reqwest::Client, market: &str, until: i64, count: usize)
 async fn get(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
     for wait in [0, 10, 30, 65] {
         tokio::time::sleep(Duration::from_secs(wait)).await;
-        let resp = http.get(url).send().await?;
+        let resp = http.get(url).send_limited().await?;
         let status = resp.status();
         if status.as_u16() == 429 || status.as_u16() == 418 || status.is_server_error() {
             continue;

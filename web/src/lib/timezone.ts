@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * The time zone every written time is in. Local by default — each device its
  * own — or UTC, or any named zone, chosen in Settings and kept with the
@@ -75,16 +78,16 @@ export function formatHm(ms: number, zone = timeZone()): string {
   return `${p.hour}:${p.minute}`;
 }
 
-/** `2026-09-16 14:03 UTC+7`. */
+/** `2026-09-16 14:03:05 UTC+7`: the callers wanting less slice it. */
 export function formatDateTime(ms: number, zone = timeZone()): string {
   const p = parts(zone, ms);
-  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ${zoneLabel(zone)}`;
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second} ${zoneLabel(zone)}`;
 }
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** `Fri 18 Sep '26 23:06`, as TradingView dates an alert. */
+/** `Fri 18 Sep '26 23:06`, as an alert is dated. */
 export function formatAlertTime(ms: number, zone = timeZone()): string {
   const p = parts(zone, ms);
   // The zone's own date, named by hand: `zone` may be `local`, which Intl does

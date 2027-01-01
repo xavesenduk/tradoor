@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
  * Footprints recorded in this browser, kept in its own database (IndexedDB) and
  * nowhere else: a minute a record, keyed by market and minute, and a record a
@@ -57,6 +60,10 @@ export async function writeMarket(record: MarketRecord): Promise<void> {
   if (!db) return void memory.markets.set(record.market, record);
   await done(db.transaction('markets', 'readwrite').objectStore('markets').put(record));
 }
+
+/** A market's record and minutes changed by one writer at a time: the recorder and the fills, in any tab. */
+export const alone = <T>(market: string, run: () => Promise<T>): Promise<T> =>
+  typeof navigator !== 'undefined' && navigator.locks ? navigator.locks.request(`tradoor-store:${market}`, run) : run();
 
 /** A market's minutes from `from` to `to`, oldest first. */
 export async function readMinutes(market: string, from: number, to: number): Promise<[number, Levels][]> {

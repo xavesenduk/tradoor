@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import solid from 'vite-plugin-solid';
 import { compress } from './compress.ts';
+import { hoverOnly } from './hover-only.ts';
+import { loadedAlready } from './loaded-already.ts';
 import { preload } from './preload.ts';
-import { site } from './site.ts';
+import { scriptVersions } from './script-versions.ts';
+import { LEARN, site } from './site.ts';
+import { themesFile } from './theme-list.ts';
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -10,12 +18,18 @@ declare const process: { env: Record<string, string | undefined> };
  *  /data on its own origin, exactly as it will behind nginx in production. */
 const server = process.env.TRADOOR_API ?? 'http://127.0.0.1:8080';
 
+/** The release, from the workspace's Cargo.toml: shown in the status bar. */
+const version = /^version = "(.+)"$/m.exec(new TextDecoder().decode(readFileSync('../Cargo.toml')))?.[1] ?? '';
+
 export default defineConfig({
-  plugins: [solid(), site(), preload(), compress()],
+  define: { 'import.meta.env.VERSION': JSON.stringify(version) },
+  plugins: [solid(), site(), themesFile(), loadedAlready(), preload(), scriptVersions(), compress()],
+  // Typed by hand in hover-only.ts (postcss is Vite's, not ours): the same plugin shape PostCSS takes.
+  css: { postcss: { plugins: [hoverOnly() as never] } },
   server: {
     port: 5173,
     // ws: the exchange stream relay for networks that block the exchanges.
-    proxy: { '/api': { target: server, ws: true }, '/data': server },
+    proxy: { '/api': { target: server, ws: true }, '/data': server, '/share/': server },
     // The built-in indicators' formulas live with the formula crate, and its tests read them too.
     fs: { allow: ['.', '../crates/frost-script/sources'] },
   },
@@ -32,7 +46,8 @@ export default defineConfig({
     target: 'es2022',
     modulePreload: { polyfill: false },
     assetsInlineLimit: 0,
-    // The app, and the Community's showcase: a page of its own that draws scripts with the same engine.
-    rolldownOptions: { input: { index: 'index.html', community: 'community.html' } },
+    // The app, the Community's showcase (a page of its own that draws scripts with the same engine),
+    // the docs, and the learn pages: plain HTML for search engines.
+    rolldownOptions: { input: { index: 'index.html', community: 'community.html', doc: 'doc.html', ...Object.fromEntries(LEARN.map((page) => [`learn-${page}`, `learn/${page}/index.html`])) } },
   },
 });

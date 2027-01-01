@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! UTC calendar arithmetic, without a date library.
 //!
 //! Every boundary in this app is UTC — weeks start on Monday, months on the 1st —
@@ -5,6 +8,7 @@
 //! Hinnant's algorithms: exact for the proleptic Gregorian calendar, integer
 //! only, and small enough that the WASM build carries no timezone data.
 
+pub const SECOND: i64 = 1_000;
 pub const MINUTE: i64 = 60_000;
 pub const HOUR: i64 = 60 * MINUTE;
 pub const DAY: i64 = 24 * HOUR;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! LEB128 varints, zigzag for signed values.
 
 pub fn put_u(buf: &mut Vec<u8>, mut v: u64) {

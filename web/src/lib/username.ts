@@ -1,15 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /**
- * The account's username: what it goes by where others see it — the Frost
- * Scripts it shares — in place of its Telegram name, which it need not give
- * away. Chosen once, in Settings or on first sharing, and never changed: the
- * server binds it to the Telegram account for good (bins/server username).
+ * The account's username: what it goes by where others see it — the chat and
+ * the Frost Scripts it shares — in place of its Telegram name, which it need
+ * not give away. A new account gets one of tradoor's making (`tradoor-k3x`)
+ * and changes it in Settings; a name it leaves stays its own (bins/server
+ * username). One that is the Telegram name is asked, in a notice, to change.
  */
 import { createSignal } from 'solid-js';
 import { api } from './api';
 import { identity, session } from './owner';
-import { readJson, writePref } from './prefs';
+import { readJson, readPref, writePref } from './prefs';
+import { toast } from './toasts';
+import { setOverlay, setSettingsSection } from '../app/ui';
 
 const KEY = 'username';
+
 
 function held(): string | null {
   const raw = readJson(KEY) as { who?: unknown; name?: unknown } | null;
@@ -26,10 +33,50 @@ export function noteUsername(next: string | null): void {
   writePref(KEY, JSON.stringify({ who: identity(), name: next }));
 }
 
-/** Chosen for good. Throws what the server said: taken, or tradoor's own. */
+/** When the notice was last shown, in days: once a day is enough. */
+const ASKED = 'usernameAsked';
+
+const [telegramNamed, setTelegramNamed] = createSignal(false);
+/** Whether the username is the account's Telegram name, giving it away. */
+export { telegramNamed };
+
+/** Whether pictures of a chart say who made them, as chosen in this browser: Settings, Chart. */
+const SIGNS = 'captureName';
+const [signs, setSigns] = createSignal(readPref(SIGNS));
+/** They do unless told not to; a username that is the Telegram name only when told to. */
+export const signsPictures = (): boolean => signs() === '1' || (signs() !== '0' && !telegramNamed());
+export function signPictures(on: boolean): void {
+  setSigns(on ? '1' : '0');
+  writePref(SIGNS, on ? '1' : '0');
+}
+
+/** The account as `/api/account` tells it: its name, and a notice, once a day, while it is the Telegram name. */
+export function noteAccount(a: { username?: string | null; asTelegram?: boolean } | null): void {
+  if (!a) return;
+  noteUsername(a.username ?? null);
+  setTelegramNamed(a.asTelegram === true);
+  const day = Math.floor(Date.now() / 86_400_000);
+  if (!a.asTelegram || Number(readJson(ASKED)) === day) return;
+  writePref(ASKED, String(day));
+  toast(
+    {
+      tone: 'info',
+      title: 'Your chat name is your Telegram name',
+      body: 'Others see it in the chat. Choose another in Settings, Account: click here.',
+      action: () => {
+        setSettingsSection('account');
+        setOverlay({ kind: 'settings' });
+      },
+    },
+    30_000,
+  );
+}
+
+/** Chosen or changed. Throws what the server said: taken, or tradoor's own. */
 export async function claimUsername(raw: string): Promise<string> {
   const r = await api.claimUsername(raw);
   noteUsername(r.username);
+  setTelegramNamed(false);
   return r.username;
 }
 

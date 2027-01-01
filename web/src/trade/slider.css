@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+/* The size's share: a line with a ring at each quarter, the theme's colour up to the handle, its share in a
+   bubble over it. Only the theme's own colours, so it follows every theme. The whole height takes the pointer. */
+.om-slide { position: relative; flex: 1; min-width: 120px; height: 20px; margin: 6px 8px 0; cursor: pointer; touch-action: none; outline: none; user-select: none; }
+.om-slide::before { content: ''; position: absolute; left: 0; right: 0; top: 9px; height: 2px; border-radius: 1px; background: var(--border); }
+.om-slide-fill { position: absolute; left: 0; top: 9px; height: 2px; border-radius: 1px; background: var(--primary); }
+.om-slide i { position: absolute; top: 7px; width: 6px; height: 6px; margin-left: -3px; border-radius: 50%; background: var(--border); pointer-events: none; }
+.om-slide i.on { background: var(--primary); }
+.om-slide b { position: absolute; top: 4px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 2px var(--bg); pointer-events: none; transition: transform .08s; }
+.om-slide:hover b, .om-slide.held b { transform: scale(1.2); }
+.om-slide:focus-visible b { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary); }
+/* The value over the handle while it is in use; a share's (the Limit size) always. */
+.om-slide em { display: none; position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); padding: 1px 5px; border-radius: 3px; background: var(--primary); color: var(--bg); font-style: normal; font-size: .625rem; font-weight: 600; white-space: nowrap; }
+.om-slide:hover em, .om-slide.held em, .om-slide:focus-visible em, .om-slide.always em { display: block; }
+.om-slide.off { opacity: 0.45; pointer-events: none; }

@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /** The tradoor server: the market catalogue, drawings and workspaces. Candles
  *  do not come through here — they are files under /data and exchange REST. */
 import type { DrawingPoint } from '../engine/protocol';
 import type { Style } from './drawing-style';
 import { listing, type Listing } from './catalog-wire';
-import { authHeaders, SIGNED_OUT, startOver } from './owner';
+import { authHeaders, SIGNED_OUT, signInLocally, startOver } from './owner';
 import { read } from './read';
+import { errorText } from './error-text';
 
 export class ApiError extends Error {
   constructor(
@@ -16,7 +20,7 @@ export class ApiError extends Error {
   }
 }
 
-export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+export { errorText };
 
 async function request<T>(path: string, init: { method?: string; body?: unknown; once?: boolean } = {}): Promise<{ status: number; body: T | null }> {
   const method = init.method ?? 'GET';
@@ -39,16 +43,20 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     throw new ApiError(res.status, res.status >= 500 ? 'the tradoor server is not reachable' : `unexpected response (${res.status})`);
   }
   if (isSignedOut(res.status, body)) startOver(SIGNED_OUT);
+  else if (res.status === 401 && (body as { local?: unknown } | null)?.local === true) signInLocally();
   return { status: res.status, body };
 }
 
 /** The server's word that what this browser holds opens nothing any more (bins/server session). */
 export const isSignedOut = (status: number, body: unknown): boolean => status === 401 && (body as { signedOut?: unknown } | null)?.signedOut === true;
 
+/** No word from the server itself: a gateway's 502/503/504 (or a CDN's 52x) is the server out of reach. */
+const failed = (status: number): string => (status >= 500 ? 'the tradoor server is not reachable' : `request failed (${status})`);
+
 /** A call answered with no body (204): only its status matters. */
 async function send(path: string, init?: { method?: string; body?: unknown }): Promise<void> {
   const { status, body } = await request<{ error?: unknown }>(path, init);
-  if (status >= 400) throw new ApiError(status, typeof body?.error === 'string' ? body.error : `request failed (${status})`);
+  if (status >= 400) throw new ApiError(status, typeof body?.error === 'string' ? body.error : failed(status));
 }
 
 /** A call answered with JSON; exported for the lazily loaded parts (the journal) to ask in the same way. */
@@ -56,7 +64,7 @@ export async function json<T>(path: string, init?: { method?: string; body?: unk
   const { status, body } = await request<T>(path, init);
   if (status >= 400 || body === null) {
     const error = (body as { error?: unknown } | null)?.error;
-    throw new ApiError(status, typeof error === 'string' ? error : `request failed (${status})`);
+    throw new ApiError(status, typeof error === 'string' ? error : failed(status));
   }
   return body;
 }
@@ -70,6 +78,8 @@ export interface Product {
   kind: 'spot' | 'perp' | 'index';
   /** What it is, where the symbol does not say: an index's or a stock's name. */
   name?: string;
+  /** What it follows where that is not a coin; none for a coin. */
+  class?: 'stock' | 'etf' | 'index' | 'commodity' | 'forex';
   priceDecimals: number | null;
   quoteVolume24h: number | null;
   lastPrice: number | null;
@@ -93,8 +103,8 @@ export interface Catalog {
 let indexed: { of: Promise<Listing>; value: Promise<Catalog> } | null = null;
 
 /** Every market on every venue, fetched once and searched locally. */
-export function catalog(): Promise<Catalog> {
-  const of = listing();
+export function catalog(fresh = false): Promise<Catalog> {
+  const of = listing(fresh);
   if (indexed?.of !== of) indexed = { of, value: of.then((c) => ({ ...c, byMarket: new Map<string, Product>(c.products.map((p) => [p.market, p])) })) };
   return indexed.value;
 }
@@ -111,6 +121,8 @@ export interface EconEvent {
   actual: string | null;
   forecast: string | null;
   previous: string | null;
+  /** Its figure is looked for from the moment it is out. */
+  awaited: boolean;
 }
 
 export interface Drawing {
@@ -127,7 +139,8 @@ export interface Drawing {
 /** A market's candle chart and its TPO chart keep separate drawings, and the training chart its own. */
 export type ChartKind = 'candles' | 'tpo' | 'training';
 
-const scope = (market: string, timeframe: string, chart: ChartKind): string => `market=${encodeURIComponent(market)}&timeframe=${encodeURIComponent(timeframe)}&chart=${chart}`;
+// Ticks and ranges are drawn on as seconds, the engine's own reading of them (worker.ts).
+const scope = (market: string, timeframe: string, chart: ChartKind): string => `market=${encodeURIComponent(market)}&timeframe=${encodeURIComponent(timeframe.replace(/^\d+[TR]$/, '1s'))}&chart=${chart}`;
 
 /** One of the four totals: 1h, 4h, 12h or 24h, over every exchange. */
 export interface LiquidationWindow {
@@ -161,11 +174,37 @@ export type LiquidationStats =
   | { ticker: string; tracked: true; now: number; coverageFrom: number; windows: LiquidationWindow[]; venues: CollectorVenue[]; recent: LiquidationRow[] };
 
 export type AlertCondition = 'crossing' | 'crossing_up' | 'crossing_down' | 'greater' | 'less';
+/** A price alert's condition, or `rule`: a rule over a chart's indicators (crates/core/src/rules.rs). */
+export type AlertKind = AlertCondition | 'rule' | 'script';
 
-export interface Alert {
+/** A script alert's script, as it was when the alert was made. */
+export interface AlertScript {
+  name: string;
+  source: string;
+  inputs: number[];
+}
+
+/** A script a rule alert reads lines of, as it was when the alert was made; its settings are in the rule. */
+export interface RuleScript {
+  /** Its kind on a chart: `fx-k3j9a2`. */
+  id: string;
+  name: string;
+  source: string;
+  /** Its lines' titles as the server read them, in the order of their keys (`p0`, `p1`…). */
+  lines?: string[];
+}
+
+/** What a rule alert carries besides a price alert's: its rule as keyed, its title, its timeframe. */
+export interface AlertRule {
+  rule?: string | null;
+  title?: string | null;
+  timeframe?: string | null;
+}
+
+export interface Alert extends AlertRule {
   id: number;
   market: string;
-  condition: AlertCondition;
+  condition: AlertKind;
   price: number;
   message: string | null;
   active: boolean;
@@ -176,6 +215,26 @@ export interface Alert {
   startPrice: number | null;
   /** How its line is drawn; what is left out is the chart's default. */
   style?: AlertStyle;
+  /** An alert that keeps running after it fires: a rule one once per bar close, a price one every time. */
+  repeat?: boolean;
+  /** A price alert firing every time: false once it fired, until the price has gone back from the level. */
+  armed?: boolean;
+  /** The open time of the bar a rule alert last fired on. */
+  lastBar?: number | null;
+  /** A rule alert the server weighs too, so it fires with no page open; otherwise only while one is. */
+  served?: boolean;
+  /** A rule alert on a watchlist: weighed on each of these, fired market by market; `market` is the first. */
+  markets?: string[] | null;
+  /** A watchlist alert's markets the server weighs; the page weighs the rest. */
+  servedMarkets?: string[];
+  /** A watchlist alert's markets that have fired, and the newest bar each fired on. */
+  firedBars?: Record<string, number>;
+  /** A script alert's script. */
+  script?: AlertScript | null;
+  /** The scripts a rule alert's rule reads lines of; none for one on built-in indicators alone. */
+  scripts?: RuleScript[] | null;
+  /** Why the server stopped an alert with a script: an error, or its step limit. */
+  error?: string | null;
 }
 
 /** An alert line's colour (`#rrggbb[aa]`, opacity included), dash and width. */
@@ -186,16 +245,18 @@ export interface AlertStyle {
 }
 
 /** One trigger, kept after its alert is edited or deleted. */
-export interface AlertLog {
+export interface AlertLog extends AlertRule {
   id: number;
   alertId: number | null;
   market: string;
-  condition: AlertCondition;
+  condition: AlertKind;
   price: number;
   message: string | null;
   time: number;
   value: number;
   startPrice: number | null;
+  /** What a script alert's alert(…) calls said on the bar it fired on. */
+  text?: string | null;
 }
 
 /** One market's taker flow: what buyers took less what sellers took. */
@@ -235,6 +296,18 @@ export interface FlowMinute {
   at: number;
   deltaUsd: number;
   price: number;
+  /** What was bought and sold in the minute, in dollars: left out by a server from before. */
+  buyUsd?: number;
+  sellUsd?: number;
+}
+
+/** What the server records volume by price for. */
+export interface FootprintMarkets {
+  /** `sized`: its orders are told apart by size too. */
+  markets: { market: string; tick: number; sized?: boolean }[];
+  /** The least an order counted may be worth, those to choose from. */
+  sizes?: number[];
+  keptDays: number;
 }
 
 /** A coin whose flow the server follows. */
@@ -520,6 +593,43 @@ export interface TelegramChat {
   zone: string | null;
   /** Hours a message stays before the bot takes it back; null keeps them. */
   clearAfterHours: number | null;
+  /** Turned off here: still linked, told nothing. */
+  muted: boolean;
+}
+
+/** A Discord user an alert is sent to, in a direct message from the bot. */
+export interface DiscordUser {
+  /** Discord's id, kept as text: it is past what a number holds exactly. */
+  userId: string;
+  name: string | null;
+  linkedAt: number;
+  offsetMinutes: number;
+  zone: string | null;
+  muted: boolean;
+}
+
+/** A browser that gets alerts as its own notifications (web push). */
+export interface PushDevice {
+  /** A hash of the device's push address: the address stays on the server. */
+  id: string;
+  label: string | null;
+  linkedAt: number;
+  offsetMinutes: number;
+  zone: string | null;
+  muted: boolean;
+}
+
+export interface PushStatus {
+  enabled: boolean;
+  /** The server's key, as `pushManager.subscribe` takes it. */
+  publicKey?: string;
+  devices: PushDevice[];
+}
+
+export interface DiscordStatus {
+  /** Whether the server was given the Discord bot's keys at all. */
+  enabled: boolean;
+  users: DiscordUser[];
 }
 
 /** The reader's clock, as the page reads it now. */
@@ -532,12 +642,43 @@ export interface Clock {
 export interface AccountStatus {
   telegram: boolean;
   bot: string | null;
+  /** Whether signing in with Discord is on offer here. */
+  discord?: boolean;
+  /** Local mode: the server's own account, and whether other devices sign in with its password. */
+  local?: { password: boolean } | null;
+  /** Whether the order system is open to this account: for now the admin's alone. */
+  trader?: boolean;
+  /** Those still being tried out, too: the admin's on tradoor's own site. */
+  trying?: boolean;
   /** The account and how many browsers are signed in to it. */
-  account: { name: string | null; since: number; devices?: number; username?: string | null } | null;
+  account: {
+    name: string | null;
+    since: number;
+    devices?: number;
+    username?: string | null;
+    /** Whether the username is the Telegram name: the page asks to change it. */
+    asTelegram?: boolean;
+    /** The key this browser signed in with. */
+    via?: string | null;
+    /** Every way into the account. */
+    keys?: { provider: string; name: string | null; since: number }[];
+  } | null;
 }
 
+/** What one account of two being joined holds. */
+export interface Holdings {
+  since: number | null;
+  keys: { provider: string; name: string | null }[];
+  drawings: number;
+  alerts: number;
+  trades: number;
+}
+
+/** How linking a key ended, or a sign-in on Discord's page. */
+export type Linked = { state: 'waiting' | 'linked' | 'gone' | 'connected' } | { state: 'elsewhere'; offer: string } | { state: 'done'; session: string };
+
 /** A sign-in waiting on the reader's yes in Telegram, done with a session for this browser, or gone. */
-export type SignIn = { state: 'waiting' } | { state: 'done'; session: string; name: string | null } | { state: 'gone' };
+export type SignIn = { state: 'waiting' } | { state: 'done'; session: string; name: string | null } | { state: 'gone' } | { state: 'linked' } | { state: 'elsewhere'; offer: string };
 
 export interface TelegramStatus {
   /** Whether the server was given a bot token at all. */
@@ -556,6 +697,10 @@ export interface Announcement {
   body: string;
   link: string | null;
   tone: 'info' | 'warn';
+  /** A strip atop the app, a banner in the middle, or a popup at the bottom centre; absent from a server before banners. */
+  place?: 'bar' | 'centre' | 'popup';
+  /** A banner's picture: an https address or one of the site's files. */
+  image?: string | null;
 }
 
 /** A Frost Script as the server keeps it: `removed` by the moderator, saying `why`, runs for no one. */
@@ -614,11 +759,47 @@ export interface ScriptBody {
   preview?: ScriptPreview;
 }
 
+/**
+ * One request for every panel asking the same thing within `ms`: the Values
+ * and Liquidations panels on one ticker poll the same day of hits, once.
+ */
+const recent = new Map<string, { at: number; answer: Promise<unknown> }>();
+function sharedJson<T>(path: string, ms: number): Promise<T> {
+  const now = Date.now();
+  const held = recent.get(path);
+  if (held && now - held.at < ms) return held.answer as Promise<T>;
+  const answer = json<T>(path);
+  recent.set(path, { at: now, answer });
+  // A failure is not kept: the next asker tries again.
+  answer.catch(() => recent.get(path)?.answer === answer && recent.delete(path));
+  return answer;
+}
+
+/** Estimated liquidations by price, per exchange; see bins/server/src/liq_map.rs. */
+export interface LiqMap {
+  coin: string;
+  window: string;
+  at: number;
+  from: number;
+  price: number;
+  /** Row `i` spans `low + i·step` to the next. */
+  low: number;
+  step: number;
+  leverage: number[];
+  venues: { id: string; label: string; since: number | null }[];
+  /** Dollars per row, one list per exchange (one in all when merged). */
+  long: number[][];
+  short: number[][];
+}
+
+let accountAsked: Promise<AccountStatus> | null = null;
+
 export const api = {
   /** This tab is on screen, for the count of those here now (lib/presence); answered with that count. */
-  here: () => json<{ online: number }>('/api/presence', { method: 'POST' }),
-  /** tradoor messenger: the messages newer than `after`, those taken down lately, and how many are here. */
-  messenger: (after: number) => json<{ messages: MessengerMessage[]; gone: number[]; online: number; accountsOnly?: boolean }>(`/api/messenger?after=${after}`),
+  here: () => json<{ online: number; dev?: number }>('/api/presence', { method: 'POST' }),
+  /** tradoor messenger: the messages newer than `after` (none: the newest few; `before`: the few older than that), those taken down lately, and how many are here. */
+  messenger: (after: number, before?: number) =>
+    json<{ messages: MessengerMessage[]; more?: boolean; gone: number[]; online: number; accountsOnly?: boolean }>(before ? `/api/messenger?before=${before}` : `/api/messenger?after=${after}`),
   sendMessage: (text: string) => json<MessengerMessage>('/api/messenger', { method: 'POST', body: { text } }),
   reportMessage: (id: number) => send(`/api/messenger/${id}/report`, { method: 'POST' }),
   async health(): Promise<{ ok: boolean; db: boolean }> {
@@ -627,23 +808,28 @@ export const api = {
     return body ?? { ok: false, db: false };
   },
   /** `fresh`: today read again from Nasdaq, which the server allows once a minute whoever asks. */
-  econ: (fresh = false) => json<{ events: EconEvent[]; pending: number }>(fresh ? '/api/econ?fresh=1' : '/api/econ'),
+  econ: (fresh = false) => json<{ events: EconEvent[]; pending: number; fred: boolean }>(fresh ? '/api/econ?fresh=1' : '/api/econ'),
   drawings: (market: string, timeframe: string, chart: ChartKind) => json<{ count: number; drawings: Drawing[] }>(`/api/drawings?${scope(market, timeframe, chart)}`),
   createDrawing: (market: string, timeframe: string, chart: ChartKind, input: { kind: string; points: DrawingPoint[]; label?: string; style?: Style }) =>
     json<{ drawing: Drawing }>(`/api/drawings?${scope(market, timeframe, chart)}`, { method: 'POST', body: input }),
   updateDrawing: (id: number, patch: { points?: DrawingPoint[]; label?: string | null; style?: Style }) => json<{ drawing: Drawing }>(`/api/drawings/${id}`, { method: 'PATCH', body: patch }),
   deleteDrawing: (id: number) => json<{ id: number }>(`/api/drawings/${id}`, { method: 'DELETE' }),
   clearDrawings: (market: string, timeframe: string, chart: ChartKind) => json<{ deleted: number }>(`/api/drawings?${scope(market, timeframe, chart)}`, { method: 'DELETE' }),
-  alerts: () => json<{ alerts: Alert[]; log: AlertLog[] }>('/api/alerts'),
-  createAlert: (input: { market: string; condition: AlertCondition; price: number; message?: string | null; atPrice?: number; style?: AlertStyle }) => json<{ alert: Alert }>('/api/alerts', { method: 'POST', body: input }),
-  updateAlert: (id: number, patch: { price?: number; condition?: AlertCondition; message?: string | null; active?: boolean; atPrice?: number; style?: AlertStyle }) => json<{ alert: Alert }>(`/api/alerts/${id}`, { method: 'PATCH', body: patch }),
-  triggerAlert: (id: number, value: number, from?: number | null) => json<{ alert: Alert; log: AlertLog | null }>(`/api/alerts/${id}`, { method: 'PATCH', body: { triggered: { value, from } } }),
+  alerts: () => json<{ alerts: Alert[]; log: AlertLog[]; account?: boolean }>('/api/alerts'),
+  createAlert: (input: { market: string; condition: AlertCondition; price: number; message?: string | null; atPrice?: number; style?: AlertStyle; repeat?: boolean } | { market: string; rule: string; scripts?: RuleScript[]; timeframe: string; repeat: boolean; message?: string | null; markets?: string[] | null } | { market: string; script: AlertScript; timeframe: string; repeat: boolean; message?: string | null; markets?: string[] | null }) =>
+    json<{ alert: Alert }>('/api/alerts', { method: 'POST', body: input }),
+  updateAlert: (id: number, patch: { price?: number; condition?: AlertCondition; message?: string | null; active?: boolean; atPrice?: number; style?: AlertStyle; rule?: string; scripts?: RuleScript[]; script?: AlertScript; timeframe?: string; repeat?: boolean; markets?: string[]; rearm?: boolean }) =>
+    json<{ alert: Alert }>(`/api/alerts/${id}`, { method: 'PATCH', body: patch }),
+  /** `bar`: a rule or script alert's, the open time of the bar it fired on; `market`: a watchlist alert's, the one it fired on; `text`: what a script's alerts said. */
+  triggerAlert: (id: number, value: number, from?: number | null, bar?: number, market?: string, text?: string | null) =>
+    json<{ alert: Alert; log: AlertLog | null }>(`/api/alerts/${id}`, { method: 'PATCH', body: { triggered: { value, from, bar, market, text } } }),
   deleteAlert: (id: number) => send(`/api/alerts/${id}`, { method: 'DELETE' }),
   clearAlerts: (which: 'stopped' | 'active' | 'all') => json<{ deleted: number }>(`/api/alerts?which=${which}`, { method: 'DELETE' }),
   restartAlerts: () => json<{ restarted: number }>('/api/alerts/restart', { method: 'POST' }),
   clearAlertLog: () => send('/api/alerts/log', { method: 'DELETE' }),
-  account: () => json<AccountStatus>('/api/account'),
-  signIn: (clock: Clock) => json<{ code: string; url: string; goodForMs: number }>('/api/account/signin', { method: 'POST', body: clock }),
+  /** Asked at once by more than one part of the page at start-up: one request for all of them. */
+  account: (): Promise<AccountStatus> => (accountAsked ??= json<AccountStatus>('/api/account').finally(() => (accountAsked = null))),
+  signIn: (clock: Clock, link?: boolean) => json<{ code: string; url: string; goodForMs: number }>('/api/account/signin', { method: 'POST', body: { ...clock, link } }),
   signedIn: (code: string) => json<SignIn>(`/api/account/signin/${encodeURIComponent(code)}`),
   signOut: () => send('/api/account/session', { method: 'DELETE' }),
   signOutEverywhere: () => json<{ signedOut: number }>('/api/account/sessions', { method: 'DELETE' }),
@@ -653,7 +839,7 @@ export const api = {
   scripts: () => json<{ scripts: Script[]; username: string | null }>('/api/scripts'),
   createScript: (s: ScriptBody) => json<Script>('/api/scripts', { method: 'POST', body: s }),
   updateScript: (id: string, s: ScriptBody) => json<Script>(`/api/scripts/${encodeURIComponent(id)}`, { method: 'PUT', body: s }),
-  /** The account's username, chosen once and for good. */
+  /** The account's username, chosen or changed. */
   claimUsername: (name: string) => json<{ username: string }>('/api/account/username', { method: 'PUT', body: { name } }),
   /** Everyone's public scripts, without their text; anyone may read them. */
   community: () => json<{ scripts: CommunityScript[] }>('/api/community'),
@@ -666,7 +852,17 @@ export const api = {
   telegramClearing: (clearAfterHours: number | null) => json<{ chats: number }>('/api/telegram', { method: 'PATCH', body: { clearAfterHours } }),
   telegramTest: () => json<{ sent: number }>('/api/telegram/test', { method: 'POST' }),
   telegramUnlink: (chatId: number) => send(`/api/telegram/${chatId}`, { method: 'DELETE' }),
-  liquidations: (ticker: string) => json<LiquidationStats>(`/api/liquidations/${encodeURIComponent(ticker)}`),
+  telegramMute: (chatId: number, muted: boolean) => json<{ changed: boolean }>(`/api/telegram/${chatId}`, { method: 'PATCH', body: { muted } }),
+  discord: () => json<DiscordStatus>('/api/discord'),
+  discordLink: (clock: Clock) => json<{ url: string; goodForMs: number }>('/api/discord/link', { method: 'POST', body: clock }),
+  discordClock: (clock: Clock) => json<{ users: number }>('/api/discord', { method: 'PATCH', body: clock }),
+  discordTest: () => json<{ sent: number }>('/api/discord/test', { method: 'POST' }),
+  discordMute: (userId: string, muted: boolean) => json<{ changed: boolean }>(`/api/discord/${userId}`, { method: 'PATCH', body: { muted } }),
+  discordUnlink: (userId: string) => send(`/api/discord/${userId}`, { method: 'DELETE' }),
+  // Under the Liquidations panel's 5 s poll, so it stays as fresh; others asking meanwhile share its answer.
+  liqMap: (q: { coin: string; window: string; span: number; rows: number; lev: number; merge?: boolean }) =>
+    sharedJson<LiqMap>(`/api/liq-map?coin=${encodeURIComponent(q.coin)}&window=${q.window}&span=${q.span}&rows=${q.rows}&lev=${q.lev}${q.merge ? '&merge=1' : ''}`, 20_000),
+  liquidations: (ticker: string) => sharedJson<LiquidationStats>(`/api/liquidations/${encodeURIComponent(ticker)}`, 4_000),
   signals: () => json<SignalsState>('/api/signals'),
   signalStats: () => json<SignalStats>('/api/signals/stats'),
   signalsNotify: (patch: { notify?: boolean; touch?: boolean; limits?: boolean }) =>
@@ -674,29 +870,32 @@ export const api = {
   flow: (coin: string) => json<FlowState>(`/api/flow?coin=${encodeURIComponent(coin)}`),
   flowFollow: (coin: string, span: FlowSpan = 'day') => json<FlowCoin & { markets: string[] }>(`/api/flow/coins/${encodeURIComponent(coin)}?for=${span}`, { method: 'PUT' }),
   flowUnfollow: (coin: string) => json<{ coin: string }>(`/api/flow/coins/${encodeURIComponent(coin)}`, { method: 'DELETE' }),
-  flowMinutes: (market: string) => json<{ market: string; thresholdUsd: number; minutes: FlowMinute[] }>(`/api/flow/minutes?market=${encodeURIComponent(market)}`),
+  /** `query`: minutes or single orders, the market, and the least the chart itself asks for (lib/flow `flowQuery`). */
+  flowMinutes: (query: string) => json<{ market: string; minutes: FlowMinute[] }>(`/api/${query}`),
   flowWatch: (market: string, watch: { thresholdUsd: number; notify: boolean }) => json<FlowWatch>(`/api/flow/${encodeURIComponent(market)}`, { method: 'PUT', body: watch }),
-  workspace: (id: string) => json<{ id: string; name: string; doc: unknown; version: number }>(`/api/workspaces/${id}`),
+  /** With `have`, the version the page holds: while it is still the server's, no doc comes back. */
+  workspace: (id: string, have?: number) => json<{ id: string; name?: string; doc?: unknown; version: number }>(`/api/workspaces/${id}${have ? `?have=${have}` : ''}`),
   /** The layouts this reader saved by name, newest first, and how many they may keep. */
   layouts: () => json<{ layouts: { id: string; name: string; version: number; updatedAt: number }[]; max: number }>('/api/workspaces'),
   deleteLayout: (id: string) => send(`/api/workspaces/${id}`, { method: 'DELETE' }),
   /** What this server records volume by price for, and at what level. */
-  async footprintMarkets(): Promise<{ markets: { market: string; tick: number }[]; keptDays: number }> {
-    const { body } = await request<{ markets: { market: string; tick: number }[]; keptDays: number }>('/api/footprint/markets');
+  async footprintMarkets(): Promise<FootprintMarkets> {
+    const { body } = await request<FootprintMarkets>('/api/footprint/markets');
     return body ?? { markets: [], keptDays: 0 };
   },
 
-  /** The minutes recorded between `from` and `to`, each as its price levels. */
-  async footprint(market: string, from: number, to: number): Promise<{ tick: number; bars: { at: number; trades: number; levels: [number, number, number][] }[] }> {
+  /** The minutes recorded between `from` and `to`, each as its price levels: of every trade, or of the orders of `min` dollars and up. */
+  async footprint(market: string, from: number, to: number, min?: number): Promise<{ tick: number; bars: { at: number; trades: number; levels: [number, number, number][] }[] }> {
     const { status, body } = await request<{ tick: number; bars: { at: number; trades: number; levels: [number, number, number][] }[] }>(
-      `/api/footprint?market=${encodeURIComponent(market)}&from=${Math.round(from)}&to=${Math.round(to)}`,
+      `/api/footprint?market=${encodeURIComponent(market)}&from=${Math.round(from)}&to=${Math.round(to)}${min ? `&min=${min}` : ''}`,
     );
     if (status >= 400 || !body) throw new ApiError(status, `no footprint for ${market}`);
     return body;
   },
 
   /** Hours of history added up into bars of `bar` ms by the server, on one grid
-   *  of rows — `ticks` of them a row, or 0 to fit — with each bar's delta extremes. */
+   *  of rows — `ticks` of them a row, or 0 to fit — with each bar's delta extremes.
+   *  `held` is the last answer's `mark`: only the bars `after` it come where all before them stand. */
   async footprintHistory(
     market: string,
     from: number,
@@ -704,9 +903,11 @@ export const api = {
     bar: number,
     unit: 'coins' | 'usd',
     ticks: number,
-  ): Promise<{ grid: number; fitted: boolean; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }> {
-    const { status, body } = await request<{ grid: number; fitted: boolean; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }>(
-      `/api/footprint/history?market=${encodeURIComponent(market)}&from=${Math.round(from)}&to=${Math.round(to)}&bar=${Math.round(bar)}&unit=${unit}&ticks=${Math.max(0, Math.round(ticks))}`,
+    held?: string | null,
+    min?: number,
+  ): Promise<{ grid: number; fitted: boolean; mark?: string | null; after?: number; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }> {
+    const { status, body } = await request<{ grid: number; fitted: boolean; mark?: string | null; after?: number; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }>(
+      `/api/footprint/history?market=${encodeURIComponent(market)}&from=${Math.round(from)}&to=${Math.round(to)}&bar=${Math.round(bar)}&unit=${unit}&ticks=${Math.max(0, Math.round(ticks))}${held ? `&held=${held}` : ''}${min ? `&min=${min}` : ''}`,
     );
     if (status >= 400 || !body) throw new ApiError(status, `no footprint history for ${market}`);
     return body;

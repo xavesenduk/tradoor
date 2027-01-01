@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 //! Every colour the chart draws with. The defaults are rsalianto's trading-chart
 //! palette; a workspace can override any of them by name.
 
@@ -14,7 +17,6 @@ pub struct Theme {
     pub bear: Color,
     pub candle_alpha: u8,
     pub volume_alpha: u8,
-    pub ema200: Color,
     pub ribbon_fast: Color,
     pub ribbon_slow: Color,
     pub ribbon_fill_alpha: u8,
@@ -39,6 +41,10 @@ pub struct Theme {
     pub tpo: Color,
     pub tpo_outside: Color,
     pub tpo_poc: Color,
+    /// A study's up and down: the candles' as the page sends them, or the
+    /// page's own where the candles' are lost on the chart (white on white).
+    pub study_up: Color,
+    pub study_down: Color,
     pub font_px: f32,
     /// The chart's text in bold: axis, badges, legends drawn on the chart, footprint numbers.
     pub font_bold: bool,
@@ -52,9 +58,8 @@ impl Default for Theme {
             border: Color::hex(0x232823),
             bull: Color::hex(0xa4c588),
             bear: Color::hex(0xd97161),
-            candle_alpha: 0xcc,
+            candle_alpha: 0xff,
             volume_alpha: 0x40,
-            ema200: Color::hex(0xffb03a),
             ribbon_fast: Color::hex(0xaafd35),
             ribbon_slow: Color::hex(0xff293a),
             ribbon_fill_alpha: 51,
@@ -75,6 +80,8 @@ impl Default for Theme {
             tpo: Color::hex(0x5f9f3a),
             tpo_outside: Color::hex(0x858c86),
             tpo_poc: Color::hex(0xe6f5d3),
+            study_up: Color::hex(0xa4c588),
+            study_down: Color::hex(0xd97161),
             font_px: 11.0,
             font_bold: false,
         }
@@ -85,7 +92,7 @@ impl Theme {
     /// Set one entry by the name a workspace stores it under. Returns false for an
     /// unknown name or an unparseable value, leaving the theme unchanged.
     pub fn set(&mut self, key: &str, value: &str) -> bool {
-        if let Some(i) = key.strip_prefix("study").and_then(|n| n.parse::<usize>().ok()) {
+        if let Some(i) = key.strip_prefix("study").and_then(tradoor_core::format::whole::<usize>) {
             return match (self.study_palette.get_mut(i), Color::parse(value)) {
                 (Some(slot), Some(c)) => {
                     *slot = c;
@@ -108,7 +115,8 @@ impl Theme {
             "border" => &mut self.border,
             "bull" => &mut self.bull,
             "bear" => &mut self.bear,
-            "ema200" => &mut self.ema200,
+            "studyUp" => &mut self.study_up,
+            "studyDown" => &mut self.study_down,
             "ribbonFast" => &mut self.ribbon_fast,
             "ribbonSlow" => &mut self.ribbon_slow,
             "crosshair" => &mut self.crosshair,
@@ -129,6 +137,14 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_study_takes_the_up_and_down_the_page_sends() {
+        let mut t = Theme::default();
+        assert_eq!((t.study_up, t.study_down), (t.bull, t.bear));
+        assert!(t.set("studyUp", "#3fb68b") && t.set("studyDown", "#f0616d"));
+        assert_eq!((t.study_up, t.study_down), (Color::hex(0x3fb68b), Color::hex(0xf0616d)));
+    }
 
     #[test]
     fn bold_text_is_a_switch_and_the_font_size_has_bounds() {

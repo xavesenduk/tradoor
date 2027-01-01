@@ -1,0 +1,99 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+/* The Order Book: its header and settings window; the rows are a worker's (engine/book-worker). */
+.book .book-head { position: relative; flex: none; height: 20px; border-bottom: 1px solid var(--border); background: var(--surface); overflow: hidden; }
+.book-title { position: absolute; top: 0; bottom: 0; display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; color: var(--muted); font-size: .625rem; white-space: nowrap; overflow: hidden; }
+.book-title.end { justify-content: flex-end; }
+.book-title.book-spread { left: 50%; transform: translateX(-50%); }
+.book-spread b { color: var(--text); font-weight: 500; }
+.book-title.mid { justify-content: center; border-left: 1px solid var(--border); }
+.book-title > span, .book-note > span, .book .toolbar .tb > span, .book-none > span { text-box: trim-both cap alphabetic; }
+.book-cell { justify-content: flex-end; }
+.book-cell:hover, .book-cell.on { color: var(--text); background: var(--surface-3); }
+.book-cell.on { box-shadow: inset 0 -2px var(--primary); }
+.book-cell.off > * { opacity: 0.4; }
+.book .book-views .tb, .book .toolbar .tb { display: inline-flex; align-items: center; padding-top: 0; padding-bottom: 0; }
+.book .toolbar .book-views { margin-left: 6px; }
+.book .toolbar .book-view { display: none; }
+.book .toolbar .book-group { max-width: 128px; }
+@container (max-width: 470px) {
+  .book .toolbar .book-views { display: none; }
+  .book .toolbar .book-view { display: block; flex: none; margin-left: 4px; max-width: 100px; }
+}
+/* Longer words in these: the unit goes sooner, or they are cut. */
+@container (max-width: 380px) {
+  :root:is(:lang(es), :lang(fr), :lang(ms), :lang(pt), :lang(ru), :lang(vi)) .book .toolbar .book-unit { display: none; }
+}
+/* Narrower still: the unit and centering are in the settings and a double-click. */
+@container (max-width: 330px) {
+  .book .toolbar .book-unit, .book .toolbar .dom-opt { display: none; }
+}
+.book .flowcanvas { touch-action: pan-x; }
+.book .flowcanvas.picking { cursor: pointer; }
+.book-none { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--surface); color: var(--dim); font-size: .75rem; text-align: center; }
+.book-guide { position: absolute; z-index: 6; inset: 27px 0 auto 0; display: flex; flex-direction: column; max-height: calc(100% - 27px); border-bottom: 1px solid var(--border); background: var(--surface); box-shadow: 0 12px 28px #0008; font-size: .75rem; outline: 0; }
+.book-guide > header { display: flex; align-items: center; flex: none; height: 30px; padding-left: 12px; border-bottom: 1px solid var(--border); font-weight: 700; }
+.book-guide > header > span:first-child { flex: 1; text-box: trim-both cap alphabetic; }
+.book-guide .x { display: inline-flex; align-items: center; justify-content: center; align-self: stretch; width: 32px; color: var(--muted); }
+.book-guide .x:hover { color: var(--primary); }
+.book-guide .all { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 12px 20px; padding: 12px; overflow-y: auto; }
+.book-guide section { display: grid; grid-template-columns: 34px 1fr; gap: 3px 10px; align-content: start; }
+.book-guide section > i { grid-row: 1 / 3; position: relative; height: 16px; margin-top: 1px; }
+.book-guide section > b { font-weight: 700; }
+.book-guide section > p { margin: 0; color: var(--muted); line-height: 1.45; }
+.book-guide .note { flex: none; margin: 0; padding: 9px 12px; border-top: 1px solid var(--border); color: var(--muted); line-height: 1.45; }
+
+/* Only when an exchange has gone quiet, and not for a blink of it. */
+.book-note { position: absolute; left: 8px; bottom: 8px; display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border: 1px solid var(--warn); background: var(--surface); color: var(--warn); font-size: .6875rem; animation: book-note 0s 2.5s both; }
+@keyframes book-note { from { visibility: hidden; } to { visibility: visible; } }
+
+.book-set { position: fixed; z-index: 48; display: flex; flex-direction: column; max-height: min(620px, calc(100dvh - 16px)); border: 1px solid var(--border); background: var(--surface); box-shadow: 0 12px 40px #000a; font-size: .75rem; outline: 0; }
+.book-set > header { display: flex; align-items: center; flex: none; height: 30px; padding-left: 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); cursor: move; user-select: none; touch-action: none; }
+.book-set .title { font-weight: 700; }
+.book-set .x { display: inline-flex; align-items: center; justify-content: center; align-self: stretch; width: 32px; color: var(--muted); }
+.book-set .x:hover { color: var(--primary); }
+.book-start { display: flex; align-items: center; flex: none; height: 38px; padding: 0 12px; }
+.book-set .link { display: inline-flex; align-items: center; color: var(--primary); font-size: .6875rem; }
+.book-set .tab-strip { padding: 0 6px; }
+.book-set .tab-strip > button { padding: 0 8px; height: 28px; font-size: .6875rem; }
+.book-set .dbody { gap: 2px; padding: 4px 12px 14px; }
+.book-set .dsection { display: flex; align-items: center; flex: none; height: 24px; margin-top: 8px; }
+.book-set .drow { min-height: 28px; }
+.book-set .dlabel { flex: 1 1 auto; color: var(--text); }
+.book-set .dctl { flex: none; }
+.book-set .title, .book-set .dlabel, .book-set .dsection > span, .book-set .tb > span, .book-set .tab-strip span, .book-set .link > span, .book-set .dbtn > span, .book-col > span, .book-venues span, .book-num { text-box: trim-both cap alphabetic; }
+.book-set .tb { display: inline-flex; align-items: center; height: 20px; }
+.book-set select { height: 22px; min-width: 108px; padding: 0 4px; }
+.book-set input[type='range'] { width: 130px; accent-color: var(--primary); }
+.book-num { width: 20px; text-align: right; }
+.book-cols { display: flex; flex-direction: column; border: 1px solid var(--border); }
+.book-col { display: flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px; }
+.book-col + .book-col { border-top: 1px solid var(--border); }
+.book-col > span:first-child { flex: 1; }
+.book-col.off > span:first-child, .book-col .always { color: var(--dim); }
+.book-col .always { font-size: .625rem; }
+.book-col .move { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; color: var(--muted); }
+.book-col .move:hover:not(:disabled) { color: var(--primary); }
+.book-col .move svg { transform: rotate(-90deg); }
+.book-col .move.down svg { transform: rotate(90deg); }
+.book-col .move.down { margin-right: 6px; }
+.book-ramp { width: 72px; height: 12px; border: 1px solid var(--border); }
+.book-quick { display: flex; gap: 6px; margin-bottom: 6px; }
+.book-quick .dbtn { display: inline-flex; align-items: center; justify-content: center; flex: 1; height: 24px; padding: 0 4px; font-size: .6875rem; white-space: nowrap; }
+.book-venues { display: flex; flex-direction: column; flex: none; max-height: 236px; overflow-y: auto; border: 1px solid var(--border); }
+.book-venues button { display: flex; align-items: center; flex: none; gap: 8px; height: 26px; padding: 0 8px; font-size: .6875rem; color: var(--muted); }
+.book-venues button.on { color: var(--text); opacity: 1; }
+.book-venues button + button { border-top: 1px solid var(--border); }
+.book-venues button:not(:disabled):hover { background: var(--surface-3); }
+.book-venues .vol { margin-left: auto; color: var(--dim); font-size: .625rem; }
+@media (max-width: 760px) {
+  /* On a phone, a sheet over the lower half: the book above it is seen changing. */
+  .book-set { inset: auto 0 0 0 !important; width: auto !important; max-height: 56dvh; border-radius: 12px 12px 0 0; }
+  .book-set > header { height: 40px; cursor: default; }
+  .book-set .x { width: 44px; }
+  .book-set .drow, .book-col, .book-venues button { min-height: 38px; }
+  .book-set .tb, .book-set select { height: 30px; }
+  .book-set select { font-size: 1rem; }
+  .book-set .tab-strip > button { height: 38px; }
+}

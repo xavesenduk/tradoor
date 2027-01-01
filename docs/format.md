@@ -13,6 +13,10 @@ files for closed years, month files for closed months, and day files within
 the current month. When a longer period closes, its file replaces the shorter
 ones. A file never changes once written.
 
+The server's IHSG files (`data/series/index/IHSG/1d/{YYYY}.tdc.gz`) are in the
+same format but are its own: no manifest, and this year's is written again each
+day.
+
 ## manifest.json
 
 ```json
@@ -63,3 +67,43 @@ compresses best — five years of 1-minute BTCUSDT is 2.65 million bars in 42 MB
 
 The reference implementation is `crates/codec/src/partition.rs`; the browser
 decodes with the same code compiled to WASM.
+
+## Metric series (TDS1)
+
+What the server records beside candles (liquidations, the long/short ratio,
+funding, open interest) is kept for good in its own files once a day closes;
+the database holds only the open days. See `bins/server/src/archive.rs`.
+
+```text
+data/metrics/{kind}/{COIN}/{step}/{YYYY-MM-DD | YYYY-MM | YYYY}.tds.gz
+data/metrics/{kind}/closed          end of the last day closed, epoch ms
+```
+
+A kind's own step (1m, 5m or 1h) goes in day files below an hour and month
+files from an hour; hours in month files, days in year files. Each closed day
+is rolled up into its hour and its day. History from before the recording
+(`tradoor-server import-history`) sits in the hour and day files, under what
+was recorded.
+
+Gzip around this, integers little-endian:
+
+```text
+magic     "TDS1"
+step      u32     milliseconds between rows
+columns   u8
+scales    u8 × columns     a column's values are integers × 10^-scale
+count     u32
+first     i64     epoch milliseconds
+
+steps     uvarint × (count − 1)   gaps between rows, in steps
+columns   per column, per row: uvarint 0 for a value left out, else the
+          zigzag of its difference from the column's last value, plus 1
+```
+
+| kind | step | columns |
+|---|---|---|
+| `liquidations` | 1m | long coins, short coins, long dollars, short dollars (summed) |
+| `long-short` | 5m | percent of accounts long on Binance, Bybit, OKX (averaged) |
+| `funding` | 1h | weighted rate, percent per eight hours (averaged) |
+| `depth` | 1m | dollars bid and asked within 1%, 2.5% and 5% of the price on each exchange, in `depth::VENUES` order (last) |
+| `open-interest` | 1h | each venue's coins, in `OiVenue::ALL` order (last); a new venue goes at the end, and a file from before it has fewer columns until it is next written |

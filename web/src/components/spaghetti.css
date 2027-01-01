@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+   Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md) */
+
+/* The Spaghetti Chart: its button and what it is doing under its name, the figure at the pointer, and its coins. */
+.spag-bar { position: absolute; z-index: 5; display: flex; align-items: center; gap: 6px; font-size: .6875rem; line-height: 1; pointer-events: none; }
+.spag-bar[hidden] { display: none; }
+.spag-bar button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 18px; padding: 0 6px; border: 1px solid var(--border); border-radius: 3px; background: var(--surface); color: var(--muted); font: inherit; line-height: 1; cursor: pointer; pointer-events: auto; }
+.spag-bar button:hover, .spag-bar button.on { color: var(--primary); }
+.spag-bar span, .spag-menu button > span, .spag-row > span, .spag-off > span { text-box: trim-both cap alphabetic; }
+
+/* The lines' own scale, over the engine's. Presses go through it: Spaghetti.tsx takes those meant for it. */
+.canvasbox > canvas.spag-scale { right: auto; pointer-events: none; }
+
+/* As wide as the price scale and as tall as the engine's own tag there, which it covers. */
+.spag-tag { position: absolute; z-index: 4; display: flex; align-items: center; justify-content: center; height: 18px; transform: translateY(-50%); background: var(--surface-3); color: var(--text); font-size: .6875rem; line-height: 1; pointer-events: none; }
+.spag-tag span { text-box: trim-both cap alphabetic; }
+
+.spag-menu { position: fixed; z-index: 60; width: 300px; max-height: 380px; display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); box-shadow: 0 6px 20px #000a; font-size: .6875rem; line-height: 1; }
+.spag-find { flex: none; box-sizing: border-box; width: 100%; height: 26px; margin: 0; padding: 0 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font: inherit; }
+.spag-find:focus { border-color: var(--primary); outline: 0; }
+.spag-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.spag-row, .spag-add { display: flex; flex: none; align-items: center; gap: 7px; height: 24px; padding: 0 4px; }
+.spag-row:hover, .spag-add:hover { background: var(--surface-2); }
+.spag-row.waiting .spag-name { color: var(--dim); }
+.spag-name { flex: 1; overflow: hidden; overflow: clip visible; text-overflow: ellipsis; white-space: nowrap; }
+.spag-row button, .spag-add { border: 0; background: none; color: var(--dim); font: inherit; cursor: pointer; }
+.spag-row button { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; }
+.spag-row button:hover, .spag-row button.on, .spag-add svg { color: var(--primary); }
+/* As wide as the two buttons of the other rows, so that every column stays in line. */
+.spag-stays { display: flex; flex: none; gap: 15px; padding: 0 4px; color: var(--primary); }
+.spag-add { width: 100%; color: var(--text); text-align: left; }
+.spag-add .dim { margin-left: auto; }
+.spag-row input[type='color'] { flex: none; width: 16px; height: 16px; padding: 0; border: 1px solid var(--border); border-radius: 3px; background: none; cursor: pointer; }
+.spag-row input[type='color']::-webkit-color-swatch-wrapper { padding: 0; }
+.spag-row input[type='color']::-webkit-color-swatch { border: 0; border-radius: 2px; }
+.spag-off { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px; max-height: 64px; overflow-y: auto; padding-top: 6px; border-top: 1px solid var(--border); }
+.spag-off button, .spag-reset { display: inline-flex; flex: none; align-items: center; justify-content: center; height: 20px; padding: 0 6px; border: 1px solid var(--border); border-radius: 3px; background: none; color: var(--muted); font: inherit; line-height: 1; cursor: pointer; }
+.spag-off button:hover, .spag-reset:hover { color: var(--primary); border-color: var(--primary); }
+
+/* On a phone, a sheet over the foot of the screen, rows a finger can hit and text iOS does not zoom into. */
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  .spag-menu { left: 8px !important; right: 8px; top: auto !important; bottom: calc(8px + env(safe-area-inset-bottom)) !important; width: auto; max-height: 60dvh; }
+  .spag-bar button + button + .dim { display: none; }
+  .spag-find { height: 38px; font-size: 1rem; }
+  .spag-row, .spag-add { height: 36px; }
+  .spag-row button { width: 32px; height: 32px; }
+  .spag-stays { gap: 27px; padding: 0 10px; }
+  .spag-row input[type='color'] { width: 24px; height: 24px; }
+}

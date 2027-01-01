@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
+
 /// <reference lib="deno.ns" />
 /**
  * The symbol picker's order, on a few markets made up for it.
@@ -75,7 +78,7 @@ Deno.test("the day's movers: dollar markets of a million or more, one per coin",
   assertEquals(quiet, [], 'nothing here turns over a million');
 });
 
-Deno.test("indices and index perpetuals are found under TradingView's names", () => {
+Deno.test('indices and index perpetuals are found under their common names', () => {
   const list: Product[] = [
     ...LIST,
     { ...market('binance-perp', 'SPXUSDT', 'SPX', 'USDT', 80), name: undefined },
@@ -86,9 +89,46 @@ Deno.test("indices and index perpetuals are found under TradingView's names", ()
   ];
   const first = (q: string) => rank(list, q, 'all', null, 'popular', popularity(list), ['index'])[0]?.market;
   assertEquals(first('NASDAQ'), 'hyperliquid-perp:XYZ100USD');
-  assertEquals(first('BTC.D'), 'index:BTC_D', 'a dot spelled as TradingView does');
-  assertEquals(first('CRYPTOCAP:TOTAL2'), 'index:TOTAL2', "TradingView's prefix names no exchange");
+  assertEquals(first('BTC.D'), 'index:BTC_D', 'a dot spelled as traders write it');
+  assertEquals(first('CRYPTOCAP:TOTAL2'), 'index:TOTAL2', 'a common prefix names no exchange');
   const spx = rank(list, 'SPX', 'all', null, 'popular', popularity(list)).map((p) => p.market);
   assertEquals(spx.slice(0, 2), ['binance-perp:SPXUSDT', 'hyperliquid-perp:SP500USD'], 'the coin spelled so first, then the index');
   assertEquals(rank(list, '', 'all', 'index', 'popular', popularity(list)).length, 2, 'the Index exchange lists them all');
+});
+
+Deno.test('a group keeps its own markets, and a currency pair is no stablecoin there', () => {
+  const tag = (p: Product, c: Product['class']): Product => ({ ...p, class: c });
+  const list = [
+    market('binance-perp', 'BTCUSDT', 'BTC', 'USDT', 900),
+    tag(market('binance-perp', 'XAUUSDT', 'XAU', 'USDT', 500), 'commodity'),
+    tag(market('kraken-spot', 'EURUSD', 'EUR', 'USD', 300), 'forex'),
+    tag(market('kraken-spot', 'EURGBP', 'EUR', 'GBP', 100), 'forex'),
+    market('binance-spot', 'USDCUSDT', 'USDC', 'USDT', 9000),
+  ];
+  const symbols = (c: Parameters<typeof rank>[7]) => rank(list, '', 'all', null, 'popular', popularity(list), [], c).map((p) => p.symbol);
+  assertEquals(symbols('crypto'), ['BTCUSDT']);
+  assertEquals(symbols('commodity'), ['XAUUSDT']);
+  assertEquals(symbols('forex').sort(), ['EURGBP', 'EURUSD']);
+  assertEquals(symbols('all').includes('USDCUSDT'), false);
+});
+
+Deno.test('every match is returned, not the first hundred', () => {
+  const many = Array.from({ length: 250 }, (_, i) => market('binance-perp', `C${i}USDT`, `C${i}`, 'USDT', 1000 - i));
+  assertEquals(rank(many, '', 'all', null, 'popular', popularity(many)).length, 250);
+  assertEquals(rank(many, 'C', 'all', null, 'popular', popularity(many)).length, 250);
+});
+
+Deno.test("a group past the coins lists every exchange's market, a name's together", () => {
+  const gold = (venue: string, volume: number): Product => ({ ...market(venue, 'XAUUSDT', 'XAU', 'USDT', volume), class: 'commodity' });
+  const list = [gold('binance-perp', 500), gold('bybit-perp', 300), { ...market('bybit-perp', 'CLUSDT', 'CL', 'USDT', 100), class: 'commodity' as const }, gold('okx-perp', 200)];
+  const got = rank(list, '', 'all', null, 'popular', popularity(list), [], 'commodity').map((p) => p.market);
+  assertEquals(got, ['binance-perp:XAUUSDT', 'bybit-perp:XAUUSDT', 'okx-perp:XAUUSDT', 'bybit-perp:CLUSDT']);
+  assertEquals(rank(list, '', 'all', null, 'popular', popularity(list), [], 'all').length, 2, 'All keeps one a name');
+});
+
+Deno.test('Nano is found by its new ticker and its old one', () => {
+  const list = [market('gate-spot', 'NANOUSDT', 'NANO', 'USDT', 14), market('kraken-spot', 'XNOUSD', 'XNO', 'USD', 125), market('binance-perp', 'XNOWUSDT', 'XNOW', 'USDT', 900)];
+  const found = (query: string) => markets(rank(list, query, 'all', null, 'popular', popularity(list)));
+  assertEquals(found('XNO'), ['kraken-spot:XNOUSD', 'gate-spot:NANOUSDT', 'binance-perp:XNOWUSDT']);
+  assertEquals(found('NANO'), ['gate-spot:NANOUSDT', 'kraken-spot:XNOUSD']);
 });

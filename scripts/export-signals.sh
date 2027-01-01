@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Tradoor Terminal © 2026 rsalianto, https://github.com/tradoor-terminal/tradoor (terms: LICENSING.md)
 # Export the Signal panel's record — every pattern, every setup and its touch,
 # the scans, and the latest replay — as CSV files in one tar.gz on stdout, for
 # weighing the rules away from the server.
